@@ -74,6 +74,11 @@ def build_parser():
     p.add_argument("--dit-token-chunk", type=int, default=None,
                    help="Run the per-token parts of the DiT blocks this many tokens at a time "
                         "(less VRAM). Default: 2048 above 1080p, else off. 0 = off.")
+    p.add_argument("--dit-offload-blocks", type=int, default=None,
+                   help="Keep this many of the 30 DiT blocks in CPU memory and copy each to the "
+                        "GPU just before it runs: about 0.31 GiB less VRAM per block, less a "
+                        "shared GPU buffer of one block (two above 15 blocks); the same result "
+                        "and about the same speed. Default: 10 above 1080p, else 0. 0 = off.")
     p.add_argument("--attention_backend", type=str, default="auto", choices=["auto", "sdpa", "flash_attn_2", "flash_attn_3", "sageattention", "xformers"],
                     help="Attention backend. 'auto' lets SwiftVR pick the fastest available backend.",)
     p.add_argument("--torch_compile", action="store_true", help="Enable torch.compile. Disabled by default to avoid long recompilation on dynamic paths.",)
@@ -109,6 +114,8 @@ def parse_args(argv=None):
         parser.error("--vae-budget must be >= 0")
     if args.dit_token_chunk is not None and args.dit_token_chunk < 0:
         parser.error("--dit-token-chunk must be >= 0")
+    if args.dit_offload_blocks is not None and not 0 <= args.dit_offload_blocks <= 30:
+        parser.error("--dit-offload-blocks must be from 0 to 30")
     if args.fps is not None:
         try:
             frame_rate(args.fps)
@@ -186,6 +193,7 @@ def main(args):
         verbose=not args.quiet,
         vae_budget_mb=args.vae_budget,
         dit_token_chunk=args.dit_token_chunk,
+        dit_offload_blocks=args.dit_offload_blocks,
         info=info,
         on_temporary=on_temporary,
         on_clip=on_clip,

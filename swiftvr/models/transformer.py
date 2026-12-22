@@ -939,6 +939,29 @@ class WanTransformer3DModel(
             underlying.token_chunk = chunk
             underlying.attn1.token_chunk = chunk
 
+    def set_block_offload(self, count: int):
+        """Keep ``count`` of the blocks (evenly spaced) in pinned CPU memory and
+        copy each to the GPU just before it runs (``offload.BlockOffloader``):
+        less VRAM, the same result. 0: all on the GPU. Needs the model on CUDA."""
+        from .offload import BlockOffloader, spread_indices
+
+        count = max(0, min(int(count or 0), len(self.blocks)))
+        current = getattr(self, "_block_offloader", None)
+        if current is not None and current.count == count:
+            return
+        if current is not None:
+            current.close()
+            self._block_offloader = None
+        if count:
+            self._block_offloader = BlockOffloader(self.blocks, spread_indices(count, len(self.blocks)))
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    @property
+    def block_offload(self) -> int:
+        current = getattr(self, "_block_offloader", None)
+        return current.count if current is not None else 0
+
     @torch.inference_mode()
     def forward(self, hidden_states, timestep, encoder_hidden_states,
                 encoder_hidden_states_image=None, return_dict=True, attention_kwargs=None):

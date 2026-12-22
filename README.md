@@ -18,6 +18,10 @@ on a 16 GB GPU and to be used as a task of a video processing queue.
     projections, RoPE, cross-attention, FFN, output head) 2048 tokens at a time
     and the windowed attention a group of windows at a time
     (`--dit-token-chunk`). The result is bit-identical to the unchunked path.
+  * Above 1080p, 10 of the 30 DiT blocks stay in pinned CPU memory and each is
+    copied to a shared GPU buffer just before it runs, overlapped with the
+    blocks in between (`--dit-offload-blocks`): 2.7 GiB less VRAM, room for a
+    hardware encoder at 4K, at the same speed and bit-identical.
   * `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` by default (an explicit
     setting in the environment wins).
 * **Errors end the run.** An exception in any pipeline thread (reader, H2D, GPU,
@@ -114,6 +118,9 @@ Memory options (they do not change the result):
   more VRAM at high resolutions).
 * `--dit-token-chunk N` (default: 2048 above 1080p, else off): run the per-token
   parts of each DiT block N tokens at a time. `0` = off.
+* `--dit-offload-blocks N` (default: 10 above 1080p, else 0): keep N of the 30
+  DiT blocks in CPU memory (about 0.31 GiB less VRAM each, less one shared
+  block-sized GPU buffer, two above 15 blocks; 0.31 GiB of RAM each). `0` = off.
 
 Environment variables: `SWIFTVR_DEBUG_MEM=1` prints the CUDA memory peak of the
 encode, DiT and decode steps of each clip.
@@ -126,7 +133,7 @@ bfloat16, PyTorch SDPA):
 | Output | Steady speed (GPU, 24-frame clips) | VRAM of the process (nvidia-smi) |
 | --- | --- | --- |
 | 1920×1080 (from 480×270) | ≈2.4 s per clip ≈ 9.9 FPS | ≈11.5 GiB |
-| 3840×2160 (from 960×540) | ≈9.9 s per clip ≈ 2.4 FPS | ≈13.2 GiB |
+| 3840×2160 (from 960×540) | ≈10.0 s per clip ≈ 2.4 FPS | ≈10.7 GiB |
 
 The first clip is slower (cuDNN autotuning), and loading the model takes about
 12 s.

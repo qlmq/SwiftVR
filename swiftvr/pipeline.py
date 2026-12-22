@@ -58,6 +58,11 @@ DEFAULT_VAE_BUDGET_MB = 256
 # Ti SUPER), so the result is bit-identical; it is also the fastest.
 DIT_CHUNK_ABOVE_TOKENS = 16384
 DIT_TOKEN_CHUNK = 2048
+# Above 1080p, this many of the 30 DiT blocks also stay in pinned CPU memory and
+# are copied to the GPU just before they run (``models.offload``): 2.7 GiB less
+# VRAM (room for a hardware encoder at 4K on a 16 GB card), the same result, and
+# no measurable slowdown (the copies overlap the other blocks). 3.1 GiB of RAM.
+DIT_OFFLOAD_BLOCKS = 10
 
 
 class SwiftVRPipeline:
@@ -113,6 +118,9 @@ class SwiftVRPipeline:
             self.dtype = _as_dtype(dtype)
 
         self.reae.to(self.device, self.dtype).eval()
+        # Offloaded blocks share GPU buffers: put them back before moving.
+        if getattr(self.transformer, "block_offload", 0):
+            self.transformer.set_block_offload(0)
 
         enable_max_fps_runtime(allow_tf32=True)
         # Pack on the loading device before transferring the model to the GPU.
@@ -168,6 +176,7 @@ class SwiftVRPipeline:
         verbose: bool = True,
         vae_budget_mb: Optional[int] = DEFAULT_VAE_BUDGET_MB,
         dit_token_chunk: Optional[int] = None,
+        dit_offload_blocks: Optional[int] = None,
         info=None,
         on_temporary=None,
         on_clip=None,
@@ -181,7 +190,10 @@ class SwiftVRPipeline:
         ``vae_budget_mb`` bounds the autoencoder's work memory per step (0 or None:
         whole chunks at once, as in the original release). ``dit_token_chunk`` runs
         the per-token parts of the DiT blocks that many tokens at a time (None:
-        automatic, only above 1080p; 0: never).
+        automatic, only above 1080p; 0: never). ``dit_offload_blocks`` keeps that
+        many DiT blocks in CPU memory, copied to the GPU as they run (None:
+        automatic, DIT_OFFLOAD_BLOCKS above 1080p on CUDA; 0: never). Neither
+        changes the result.
 
         The video is encoded with ``encoder`` (an ``encoding.VideoEncoder``; None: its
         defaults, libx265 CRF 20 8-bit 4:2:0 as the original command line; the
@@ -206,11 +218,18 @@ class SwiftVRPipeline:
         total_frames = padded_4k_plus_1_count(raw_total)
 
         out_h, out_w, pad_h, pad_w = self._target_size(lq_h, lq_w, resolution, upscale)
+        tokens = (clip_len // 4 + 1) * ((out_h + pad_h) // 32) * ((out_w + pad_w) // 32)
+        above_1080p = tokens > DIT_CHUNK_ABOVE_TOKENS
         if dit_token_chunk is None:
-            tokens = (clip_len // 4 + 1) * ((out_h + pad_h) // 32) * ((out_w + pad_w) // 32)
-            dit_token_chunk = DIT_TOKEN_CHUNK if tokens > DIT_CHUNK_ABOVE_TOKENS else 0
+            dit_token_chunk = DIT_TOKEN_CHUNK if above_1080p else 0
         if hasattr(self.transformer, "set_token_chunk"):
             self.transformer.set_token_chunk(dit_token_chunk or None)
+        if dit_offload_blocks is None:
+            dit_offload_blocks = DIT_OFFLOAD_BLOCKS if above_1080p else 0
+        if self.device.type != "cuda":
+            dit_offload_blocks = 0
+        if hasattr(self.transformer, "set_block_offload"):
+            self.transformer.set_block_offload(dit_offload_blocks)
         if verbose:
             notes = []
             if total_frames != raw_total:
