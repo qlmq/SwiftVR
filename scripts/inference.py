@@ -9,8 +9,11 @@ Thin wrapper around ``swiftvr.SwiftVRPipeline``; all defaults live in
 """
 
 import argparse
+import os
 
-from swiftvr import SwiftVRPipeline
+# Less fragmentation of the CUDA memory (the transformer alone takes ~9.4 GiB);
+# an explicit setting in the environment wins.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 
 def _parse_resolution(value):
@@ -39,6 +42,12 @@ def build_parser():
     p.add_argument("--save-format", type=str, default="", help="Set to 'yuv444p' for 4:4:4 mp4.")
     p.add_argument("--ffmpeg-preset", type=str, default="", help="x265 preset (e.g. fast, medium).")
     p.add_argument("--queue-size", type=int, default=3, help="Pipeline queue depth.")
+    p.add_argument("--vae-budget", type=int, default=256,
+                   help="Work memory (MiB) of the autoencoder per step; does not change the "
+                        "result. 0 = whole chunks at once (original behaviour, more VRAM).")
+    p.add_argument("--dit-token-chunk", type=int, default=None,
+                   help="Run the per-token parts of the DiT blocks this many tokens at a time "
+                        "(less VRAM). Default: 2048 above 1080p, else off. 0 = off.")
     p.add_argument("--attention_backend", type=str, default="auto", choices=["auto", "sdpa", "flash_attn_2", "flash_attn_3", "sageattention", "xformers"],
                     help="Attention backend. 'auto' lets SwiftVR pick the fastest available backend.",)
     p.add_argument("--torch_compile", action="store_true", help="Enable torch.compile. Disabled by default to avoid long recompilation on dynamic paths.",)
@@ -50,6 +59,12 @@ def build_parser():
 
 def main():
     args = build_parser().parse_args()
+    if args.vae_budget < 0:
+        raise SystemExit("--vae-budget must be >= 0")
+    if args.dit_token_chunk is not None and args.dit_token_chunk < 0:
+        raise SystemExit("--dit-token-chunk must be >= 0")
+
+    from swiftvr import SwiftVRPipeline
 
     pipe = SwiftVRPipeline.from_pretrained(args.checkpoint).to(
         args.device, dtype=args.dtype,
@@ -69,6 +84,8 @@ def main():
         ffmpeg_preset=args.ffmpeg_preset,
         queue_size=args.queue_size,
         verbose=not args.quiet,
+        vae_budget_mb=args.vae_budget,
+        dit_token_chunk=args.dit_token_chunk,
     )
 
     print(f"\nDone. {stats['frames']} frames in {stats['seconds']:.2f}s "

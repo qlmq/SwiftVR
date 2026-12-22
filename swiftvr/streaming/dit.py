@@ -100,8 +100,20 @@ def _dit_forward_chunk(transformer, chunk, temb, tp, enc_hs, t_off=0):
     else:
         shift, scale = (transformer.scale_shift_table.to(temb.device)
                         + temb.unsqueeze(1)).chunk(2, dim=1)
-    hs = (transformer.norm_out(hs.float()) * (1 + scale.to(hs.device)) + shift.to(hs.device)).type_as(hs)
-    hs = transformer.proj_out(hs)
+    scale, shift = scale.to(hs.device), shift.to(hs.device)
+
+    def head(h):
+        return transformer.proj_out((transformer.norm_out(h.float()) * (1 + scale) + shift).type_as(h))
+
+    chunk = getattr(transformer, "token_chunk", None)
+    if chunk and hs.shape[1] > chunk and scale.shape[1] == 1:
+        # Per token, a few tokens at a time (the float32 temporaries are large).
+        out = hs.new_empty(hs.shape[0], hs.shape[1], transformer.proj_out.out_features)
+        for s in range(0, hs.shape[1], chunk):
+            out[:, s:s + chunk] = head(hs[:, s:s + chunk])
+        hs = out
+    else:
+        hs = head(hs)
     hs = hs.reshape(B, ppf, pph, ppw, p_t, p_h, p_w, -1).permute(0, 7, 1, 4, 2, 5, 3, 6)
     return hs.flatten(6, 7).flatten(4, 5).flatten(2, 3)
 

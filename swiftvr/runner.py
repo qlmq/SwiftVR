@@ -4,12 +4,14 @@ Overlaps host reading, host->device copy, GPU restoration and disk writing on
 separate threads/CUDA streams to maximise sustained throughput.
 """
 
+import sys
 import time
 import queue
 import threading
-import traceback
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
+
+import os
 
 import torch
 
@@ -66,6 +68,47 @@ def _stop_item():
     return _Item(clip_idx=-1, stop=True)
 
 
+_DEBUG_MEM = os.environ.get("SWIFTVR_DEBUG_MEM", "") not in ("", "0")
+
+
+def _mem_mark(label):
+    """With SWIFTVR_DEBUG_MEM=1, print the CUDA allocation peak since the last mark."""
+    if _DEBUG_MEM and torch.cuda.is_available():
+        gib = 1024 ** 3
+        print(f"  [mem] {label}: peak {torch.cuda.max_memory_allocated() / gib:.2f}GiB "
+              f"now {torch.cuda.memory_allocated() / gib:.2f}GiB "
+              f"reserved {torch.cuda.memory_reserved() / gib:.2f}GiB", flush=True)
+        torch.cuda.reset_peak_memory_stats()
+
+
+def _put(q, item, stop_event) -> bool:
+    """``q.put`` that gives up (returns False) once ``stop_event`` is set."""
+    while not stop_event.is_set():
+        try:
+            q.put(item, timeout=0.1)
+            return True
+        except queue.Full:
+            pass
+    return False
+
+
+def _get(q, stop_event):
+    """``q.get`` that returns None once ``stop_event`` is set."""
+    while not stop_event.is_set():
+        try:
+            return q.get(timeout=0.1)
+        except queue.Empty:
+            pass
+    return None
+
+
+def _encode_group_frames(out_h, out_w, pad_h, pad_w, budget):
+    """Frames to preprocess and encode at a time (the encoder keeps the frames of
+    an unfinished latent in its state, so any number works)."""
+    frame_bytes = 3 * (out_h + pad_h) * (out_w + pad_w) * 2
+    return max(1, int(budget // max(1, 4 * frame_bytes)))
+
+
 def run_pipeline(
     *,
     video_path,
@@ -93,7 +136,19 @@ def run_pipeline(
     queue_size: int = 3,
     png_frame_names: Optional[List[str]] = None,
     verbose: bool = True,
+    source_frames: Optional[int] = None,
+    vae_budget: Optional[int] = None,
+    release_cache: bool = False,
 ):
+    """Restore ``video_path`` chunk by chunk on four threads.
+
+    ``total_frames`` (4k + 1) frames are processed; frames past the
+    ``source_frames`` of the input repeat its last frame and are not written.
+    ``vae_budget`` (bytes, None = no limit) bounds the autoencoder's work memory.
+    ``release_cache`` returns the cached CUDA memory between the encode, DiT and
+    decode steps (less fragmentation at high resolutions, a little slower).
+    """
+    source_frames = total_frames if source_frames is None else int(source_frames)
     q_read = queue.Queue(maxsize=max(1, queue_size))
     q_gpu = queue.Queue(maxsize=max(1, queue_size))
     q_write = queue.Queue(maxsize=max(1, queue_size))
@@ -107,40 +162,38 @@ def run_pipeline(
     h2d_stream = torch.cuda.Stream(device=device) if use_cuda else None
     d2h_stream = torch.cuda.Stream(device=device) if use_cuda else None
 
-    def record_error(stage_name):
-        stage_errors.append((stage_name, traceback.format_exc()))
+    def record_error(stage_name, exc):
+        # Never blocks: the other stages see stop_event and leave their loops.
+        stage_errors.append((stage_name, exc))
         stop_event.set()
-        for q in (q_read, q_gpu, q_write):
-            try:
-                q.put(_stop_item())
-            except Exception:
-                pass
 
     def reader_worker():
         try:
             clips = iter_video_clips_fixed_scheme(
-                video_path, clip_len=clip_len, total_frames=total_frames, crop_h=lq_h, crop_w=lq_w)
+                video_path, clip_len=clip_len, total_frames=total_frames, crop_h=lq_h, crop_w=lq_w,
+                source_frames=source_frames)
             for spec, cpu_rgb in clips:
                 if stop_event.is_set():
-                    break
+                    return
                 try:
                     cpu_rgb = cpu_rgb.pin_memory()
                 except Exception:
                     pass
-                q_read.put(_Item(clip_idx=spec.clip_idx, spec=spec, cpu_rgb=cpu_rgb))
-            q_read.put(_stop_item())
-        except Exception:
-            record_error("reader")
+                if not _put(q_read, _Item(clip_idx=spec.clip_idx, spec=spec, cpu_rgb=cpu_rgb), stop_event):
+                    return
+            _put(q_read, _stop_item(), stop_event)
+        except BaseException as e:
+            record_error("reader", e)
 
     def h2d_worker():
         try:
             while True:
-                item = q_read.get()
+                item = _get(q_read, stop_event)
+                if item is None:
+                    return
                 if item.stop:
-                    q_gpu.put(_stop_item())
-                    break
-                if stop_event.is_set():
-                    continue
+                    _put(q_gpu, _stop_item(), stop_event)
+                    return
                 if use_cuda:
                     se = torch.cuda.Event(enable_timing=True)
                     ee = torch.cuda.Event(enable_timing=True)
@@ -153,52 +206,81 @@ def run_pipeline(
                 else:
                     item.gpu_rgb = item.cpu_rgb.to(device=device)
                 item.cpu_rgb = None
-                q_gpu.put(item)
-        except Exception:
-            record_error("h2d")
+                if not _put(q_gpu, item, stop_event):
+                    return
+        except BaseException as e:
+            record_error("h2d", e)
 
-    def _start_d2h(item):
-        if item.rgb_out_gpu is None or item.rgb_out_gpu.shape[1] == 0:
-            item.rgb_out_cpu = None
-            return item
+    def _encode(gpu_rgb, spec):
+        """Preprocess and encode the clip a few frames at a time; returns the
+        latents ``[1, n, C, h, w]``."""
+        if spec.ctype == ChunkType.LAST:
+            # The LAST chunk is completed to 4b + 4 frames with its last frame.
+            gpu_rgb = torch.cat([gpu_rgb, gpu_rgb[-1:].expand(3, -1, -1, -1)], dim=0)
+        step = (_encode_group_frames(out_h, out_w, pad_h, pad_w, vae_budget)
+                if vae_budget else gpu_rgb.shape[0])
+        zs = []
+        for s in range(0, gpu_rgb.shape[0], step):
+            clip_rgb = preprocess_clip_uint8(
+                gpu_rgb[s:s + step], out_h=out_h, out_w=out_w, mode=upscale_mode,
+                pad_h=pad_h, pad_w=pad_w, dtype=dtype)
+            z = tae_stream.encode_frames(clip_rgb, vae_budget)
+            del clip_rgb
+            if z is not None:
+                zs.append(z)
+        return zs[0] if len(zs) == 1 else torch.cat(zs, dim=1)
+
+    def _decode_to_host(z_ntchw, spec, n_lat_in):
+        """Decode the latents part by part, copying each part to one pinned host
+        buffer as soon as it is ready. Returns (buffer, frames, done_event)."""
+        n_out = 4 * n_lat_in - (tae_stream.model.frames_to_trim if spec.is_first_decode else 0)
+        shape = (1, n_out, 3, out_h, out_w)
         try:
-            cpu_buf = torch.empty(item.rgb_out_gpu.shape, dtype=item.rgb_out_gpu.dtype,
-                                  device="cpu", pin_memory=True)
+            buf = torch.empty(shape, dtype=dtype, device="cpu", pin_memory=use_cuda)
         except Exception:
-            cpu_buf = torch.empty(item.rgb_out_gpu.shape, dtype=item.rgb_out_gpu.dtype, device="cpu")
+            buf = torch.empty(shape, dtype=dtype, device="cpu")
+        cur = torch.cuda.current_stream(device=device) if use_cuda else None
+        off = 0
+        for part in tae_stream.iter_decode_fixed(z_ntchw, spec, vae_budget):
+            part = crop_spatial_padding_ntchw(part, pad_h, pad_w)
+            if not part.is_contiguous():
+                part = part.contiguous()
+            n = part.shape[1]
+            if use_cuda:
+                d2h_stream.wait_stream(cur)
+                with torch.cuda.stream(d2h_stream):
+                    buf[:, off:off + n].copy_(part, non_blocking=True)
+                part.record_stream(d2h_stream)
+            else:
+                buf[:, off:off + n].copy_(part)
+            off += n
+            del part
+        done = None
         if use_cuda:
-            se = torch.cuda.Event(enable_timing=True)
-            ee = torch.cuda.Event(enable_timing=True)
-            with torch.cuda.stream(d2h_stream):
-                se.record(d2h_stream)
-                cpu_buf.copy_(item.rgb_out_gpu, non_blocking=True)
-                try:
-                    item.rgb_out_gpu.record_stream(d2h_stream)
-                except Exception:
-                    pass
-                ee.record(d2h_stream)
-            item.d2h_event = ee
-        else:
-            cpu_buf.copy_(item.rgb_out_gpu)
-        item.rgb_out_cpu = cpu_buf
-        return item
+            done = torch.cuda.Event()
+            done.record(d2h_stream)
+        return (buf if off == n_out else buf[:, :off]), off, done
 
     def gpu_worker():
         try:
             tae_stream.reset()
             dit_stream.reset()
             n_lat = clip_len // 4
-            prev_dit_out_cpu = None
+            prev_lq_lat = None
+            emitted = 0
 
             while True:
-                item = q_gpu.get()
+                item = _get(q_gpu, stop_event)
+                if item is None:
+                    return
                 if item.stop:
                     break
-                if stop_event.is_set():
-                    continue
 
                 if item.h2d_event is not None:
-                    torch.cuda.current_stream(device=device).wait_event(item.h2d_event)
+                    cur = torch.cuda.current_stream(device=device)
+                    cur.wait_event(item.h2d_event)
+                    # Allocated on the copy stream, read on this one.
+                    item.gpu_rgb.record_stream(cur)
                 spec = item.spec
 
                 if use_cuda:
@@ -208,25 +290,33 @@ def run_pipeline(
                 else:
                     t0 = time.perf_counter()
 
-                clip_rgb = preprocess_clip_uint8(
-                    item.gpu_rgb, out_h=out_h, out_w=out_w, mode=upscale_mode,
-                    pad_h=pad_h, pad_w=pad_w, dtype=dtype)
-                z = tae_stream.encode_chunk_fixed(clip_rgb, spec)
+                _mem_mark(f"clip {item.clip_idx} before")
+                z = _encode(item.gpu_rgb, spec)
+                item.gpu_rgb = None
+                n_lat_in = z.shape[1]
+                _mem_mark(f"clip {item.clip_idx} encode")
+                if release_cache and use_cuda:
+                    torch.cuda.empty_cache()
 
                 if spec.ctype == ChunkType.LAST:
                     z_ntchw = dit_stream.denoise_last_chunk(
-                        z, spec, prompt_emb, prev_dit_out_cpu, n_lat, device, dtype)
+                        z, spec, prompt_emb, prev_lq_lat, n_lat, device, dtype)
                 else:
                     z_bcfhw = z.permute(0, 2, 1, 3, 4).contiguous()
                     z_den = dit_stream.denoise(z_bcfhw, prompt_emb)
                     z_ntchw = z_den.permute(0, 2, 1, 3, 4).contiguous()
-                    prev_dit_out_cpu = z_bcfhw[:, :, -n_lat:].detach().cpu().clone()
+                    prev_lq_lat = z_bcfhw[:, :, -n_lat:].clone()
+                    del z_bcfhw, z_den
+                del z
+                _mem_mark(f"clip {item.clip_idx} dit")
+                if release_cache and use_cuda:
+                    torch.cuda.empty_cache()
 
-                rgb_out = tae_stream.decode_chunk_fixed(z_ntchw, spec)
-                if rgb_out is not None and rgb_out.shape[1] > 0:
-                    item.rgb_out_gpu = crop_spatial_padding_ntchw(rgb_out, pad_h, pad_w).detach()
-                else:
-                    item.rgb_out_gpu = None
+                item.rgb_out_cpu, out_n, item.d2h_event = _decode_to_host(z_ntchw, spec, n_lat_in)
+                del z_ntchw
+                _mem_mark(f"clip {item.clip_idx} decode")
+                if release_cache and use_cuda:
+                    torch.cuda.empty_cache()
 
                 if use_cuda:
                     t_end.record(torch.cuda.current_stream(device=device))
@@ -234,57 +324,66 @@ def run_pipeline(
                 else:
                     item.timings["gpu"] = time.perf_counter() - t0
 
+                # Frames past the end of the input (padding to 4k + 1) are not written.
+                keep = max(0, min(out_n, source_frames - emitted))
+                emitted += out_n
                 if verbose:
-                    out_n = 0 if item.rgb_out_gpu is None else item.rgb_out_gpu.shape[1]
-                    fps = out_n / item.timings["gpu"] if item.timings["gpu"] > 0 else 0.0
+                    fps = keep / item.timings["gpu"] if item.timings["gpu"] > 0 else 0.0
                     print(f"  [gpu] {spec.ctype.value:6s} clip {item.clip_idx}: "
-                          f"out={out_n}f time={item.timings['gpu']:.3f}s gpu_fps={fps:.2f}")
+                          f"out={keep}f time={item.timings['gpu']:.3f}s gpu_fps={fps:.2f}")
 
-                item.gpu_rgb = None
-                q_write.put(_start_d2h(item))
-                del clip_rgb, z, z_ntchw, rgb_out
+                if not _put(q_write, item, stop_event):
+                    return
 
-            q_write.put(_stop_item())
-        except Exception:
-            record_error("gpu")
+            _put(q_write, _stop_item(), stop_event)
+        except BaseException as e:
+            record_error("gpu", e)
 
     def writer_worker():
         writer = None
         try:
             while True:
-                item = q_write.get()
-                if item.stop:
+                item = _get(q_write, stop_event)
+                if item is None or item.stop:
                     break
-                if stop_event.is_set():
-                    continue
                 if item.d2h_event is not None:
                     item.d2h_event.synchronize()
-                item.rgb_out_gpu = None
+
+                video = item.rgb_out_cpu
+                remaining = source_frames - frames_state["next_idx"]
+                if video is not None and video.shape[1] > remaining:
+                    video = video[:, :max(0, remaining)]
 
                 n_written = n_consumed = 0
-                if item.rgb_out_cpu is not None and item.rgb_out_cpu.shape[1] > 0:
+                if video is not None and video.shape[1] > 0:
                     if png_save:
                         n_written, n_consumed = append_chunk_to_png_dir(
-                            item.rgb_out_cpu, png_output_dir, start_idx=frames_state["next_idx"],
+                            video, png_output_dir, start_idx=frames_state["next_idx"],
                             frame_names=png_frame_names, written_once=png_written_once)
                     else:
                         if writer is None:
                             writer = open_stream_video_writer(
                                 final_output_path, fps=source_fps, video_format=save_format,
                                 preset=ffmpeg_preset, quality=quality)
-                        frames = ntchw_to_uint8_frames(item.rgb_out_cpu)
+                        frames = ntchw_to_uint8_frames(video)
                         if frames is not None:
                             for frame in frames:
                                 writer.append_data(frame)
                             n_written = n_consumed = int(frames.shape[0])
+                del video
+                item.rgb_out_cpu = None
 
                 frames_state["next_idx"] += n_consumed
                 frames_state["saved"] += n_written
-        except Exception:
-            record_error("writer")
+        except BaseException as e:
+            record_error("writer", e)
         finally:
             if writer is not None:
-                writer.close()
+                try:
+                    writer.close()
+                except BaseException as e:
+                    if not stage_errors:
+                        record_error("writer", e)
 
     threads = [
         threading.Thread(target=reader_worker, name="reader", daemon=True),
@@ -295,13 +394,28 @@ def run_pipeline(
     t0 = time.perf_counter()
     for th in threads:
         th.start()
-    for th in threads:
-        th.join()
+    try:
+        # Short timeouts keep the main thread responsive to Ctrl+C (Windows).
+        while any(th.is_alive() for th in threads):
+            for th in threads:
+                th.join(timeout=0.1)
+            if stop_event.is_set():
+                # A stage failed: give the others a moment to leave (a long GPU
+                # call cannot be interrupted); the threads are daemons.
+                deadline = time.perf_counter() + 30.0
+                while any(th.is_alive() for th in threads) and time.perf_counter() < deadline:
+                    for th in threads:
+                        th.join(timeout=0.1)
+                break
+    except BaseException:
+        stop_event.set()
+        raise
     wall_time = time.perf_counter() - t0
 
     if stage_errors:
-        name, err = stage_errors[0]
-        raise RuntimeError(f"Pipeline stage '{name}' failed:\n{err}")
+        name, exc = stage_errors[0]
+        print(f"[error] pipeline stage '{name}' failed", file=sys.stderr, flush=True)
+        raise exc
 
     written = frames_state["saved"] if png_save else frames_state["next_idx"]
     return written, wall_time

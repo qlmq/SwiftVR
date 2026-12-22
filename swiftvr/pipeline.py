@@ -10,6 +10,7 @@ embedding, and exposes both an offline whole-file API (``restore_video``) and a
 causal chunk-by-chunk API (``stream``).
 """
 
+import os
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -20,6 +21,7 @@ from .models import ReAE, WanTransformer3DModel
 from .streaming import StreamingTAE, StreamingDiT
 from .io import (
     get_video_info,
+    padded_4k_plus_1_count,
     selected_output_frame_names,
     preprocess_clip_uint8,
     crop_spatial_padding_ntchw,
@@ -44,6 +46,17 @@ def _as_dtype(dtype) -> torch.dtype:
 
 def _aligned_pad(size: int, multiple: int = 32) -> int:
     return (multiple - size % multiple) % multiple
+
+
+# Work memory of the autoencoder per step (see ``StreamingTAE``). The arithmetic
+# does not depend on it; smaller values only split the work more finely.
+DEFAULT_VAE_BUDGET_MB = 256
+# Sequences longer than this many tokens (above 1080p) run the per-token parts of
+# the DiT blocks in chunks of DIT_TOKEN_CHUNK tokens. With 2048 the cuBLAS kernels
+# are the same as for the whole sequence (checked at 1080p and 4K on an RTX 4070
+# Ti SUPER), so the result is bit-identical; it is also the fastest.
+DIT_CHUNK_ABOVE_TOKENS = 16384
+DIT_TOKEN_CHUNK = 2048
 
 
 class SwiftVRPipeline:
@@ -151,12 +164,19 @@ class SwiftVRPipeline:
         ffmpeg_preset: str = "",
         queue_size: int = 3,
         verbose: bool = True,
+        vae_budget_mb: Optional[int] = DEFAULT_VAE_BUDGET_MB,
+        dit_token_chunk: Optional[int] = None,
     ) -> dict:
         """Restore a whole video file or image folder.
 
         ``resolution`` is the output ``(width, height)``; if omitted the output
         is the low-quality input upscaled by ``upscale``. ``clip_len`` must be a
-        multiple of 4.
+        multiple of 4. Every input frame is restored and written.
+
+        ``vae_budget_mb`` bounds the autoencoder's work memory per step (0 or None:
+        whole chunks at once, as in the original release). ``dit_token_chunk`` runs
+        the per-token parts of the DiT blocks that many tokens at a time (None:
+        automatic, only above 1080p; 0: never).
         """
         if clip_len % 4 != 0:
             raise ValueError(f"clip_len must be a multiple of 4, got {clip_len}")
@@ -167,9 +187,23 @@ class SwiftVRPipeline:
         output_path = Path(output_path)
 
         raw_total, lq_h, lq_w, src_fps = get_video_info(input_path, fallback_fps=fps or 30)
-        total_frames = 4 * ((raw_total - 1) // 4) + 1
+        if raw_total <= 0:
+            raise ValueError(f"No frames in {input_path}")
+        total_frames = padded_4k_plus_1_count(raw_total)
 
         out_h, out_w, pad_h, pad_w = self._target_size(lq_h, lq_w, resolution, upscale)
+        if dit_token_chunk is None:
+            tokens = (clip_len // 4 + 1) * ((out_h + pad_h) // 32) * ((out_w + pad_w) // 32)
+            dit_token_chunk = DIT_TOKEN_CHUNK if tokens > DIT_CHUNK_ABOVE_TOKENS else 0
+        if hasattr(self.transformer, "set_token_chunk"):
+            self.transformer.set_token_chunk(dit_token_chunk or None)
+        if verbose:
+            notes = []
+            if total_frames != raw_total:
+                notes.append(f"{total_frames - raw_total} padding frame(s) at the end, not written")
+            print(f"[swiftvr] {raw_total} frames {lq_w}x{lq_h} -> {out_w}x{out_h}"
+                  + (f" (processed as {out_w + pad_w}x{out_h + pad_h})" if pad_h or pad_w else "")
+                  + (f"; {'; '.join(notes)}" if notes else ""), flush=True)
         final_video_path, png_output_dir = self._resolve_output(input_path, output_path, png_save)
         png_frame_names = (selected_output_frame_names(input_path)
                            if (png_save and input_path.is_dir()) else None)
@@ -198,6 +232,10 @@ class SwiftVRPipeline:
             queue_size=queue_size,
             png_frame_names=png_frame_names,
             verbose=verbose,
+            source_frames=raw_total,
+            vae_budget=(int(vae_budget_mb) << 20) if vae_budget_mb else None,
+            release_cache=(os.environ["SWIFTVR_RELEASE_CACHE"] not in ("", "0")
+                           if "SWIFTVR_RELEASE_CACHE" in os.environ else bool(dit_token_chunk)),
         )
         return {"frames": written, "seconds": wall,
                 "fps": (written / wall if wall > 0 else 0.0),

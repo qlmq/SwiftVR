@@ -22,8 +22,12 @@ from .streaming.chunk import ChunkSpec, build_chunk_specs
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
 VIDEO_EXTS = (".mp4", ".avi", ".mov", ".mkv")
-KEEP_MAX_4K1 = True
-CROP_LQ_MULTIPLE = 8
+# The original release dropped the last (n - 1) % 4 frames and cropped the input
+# to a multiple of 8. Now every frame is kept (the tail is padded to 4k + 1 frames
+# with the last frame, and the padding is not written) and the size is kept (the
+# output is padded to a multiple of 32 and cropped back).
+KEEP_MAX_4K1 = False
+CROP_LQ_MULTIPLE = 1
 
 _INTERP_NEEDS_ALIGN = ("linear", "bilinear", "bicubic", "trilinear")
 
@@ -51,6 +55,11 @@ def _numeric_sort_key(path: Path):
 
 def _max_4k_plus_1_count(n: int) -> int:
     return ((n - 1) // 4) * 4 + 1 if n > 0 else 0
+
+
+def padded_4k_plus_1_count(n: int) -> int:
+    """Smallest 4k + 1 that is at least ``n``."""
+    return ((n - 1 + 3) // 4) * 4 + 1 if n > 0 else 0
 
 
 def list_image_frames(folder_path) -> List[Path]:
@@ -92,7 +101,7 @@ def _read_image_chunk_uint8(paths: List[Path], crop_h: int, crop_w: int) -> torc
 
 def get_video_info(video_path, fallback_fps=30) -> Tuple[int, int, int, float]:
     """Return (total_frames, lq_height, lq_width, fps) with sizes cropped to a
-    multiple of ``CROP_LQ_MULTIPLE``."""
+    multiple of ``CROP_LQ_MULTIPLE`` (1: not cropped)."""
     path = Path(video_path)
     if path.is_dir():
         frames = list_image_frames(path)
@@ -121,19 +130,24 @@ def selected_output_frame_names(input_folder) -> List[str]:
 
 def iter_video_clips_fixed_scheme(
     video_path, clip_len: int, total_frames: int, crop_h: int, crop_w: int,
+    source_frames: Optional[int] = None,
 ) -> Iterator[Tuple[ChunkSpec, torch.Tensor]]:
     """Yield ``(spec, raw_uint8_frames)`` for each fixed-size chunk.
 
-    ``raw_uint8_frames`` is a CPU ``[T, H, W, 3]`` uint8 tensor.
+    ``raw_uint8_frames`` is a CPU ``[T, H, W, 3]`` uint8 tensor. Frames from
+    ``source_frames`` on (the padding up to ``total_frames``) repeat the last one.
     """
     path = Path(video_path)
     specs = build_chunk_specs(total_frames, clip_len)
+    last = (total_frames if source_frames is None else int(source_frames)) - 1
+
+    def indices(spec):
+        return [min(i, last) for i in range(spec.frame_start, spec.frame_start + spec.frame_count)]
 
     if path.is_dir():
         all_paths = list_image_frames(path)
         for spec in specs:
-            chunk_paths = all_paths[spec.frame_start: spec.frame_start + spec.frame_count]
-            yield spec, _read_image_chunk_uint8(chunk_paths, crop_h, crop_w)
+            yield spec, _read_image_chunk_uint8([all_paths[i] for i in indices(spec)], crop_h, crop_w)
     else:
         try:
             decord.bridge.set_bridge("torch")
@@ -141,8 +155,7 @@ def iter_video_clips_fixed_scheme(
             pass
         vr = decord.VideoReader(uri=path.as_posix())
         for spec in specs:
-            idx = list(range(spec.frame_start, spec.frame_start + spec.frame_count))
-            frames = _decord_batch_to_torch(vr.get_batch(idx))
+            frames = _decord_batch_to_torch(vr.get_batch(indices(spec)))
             yield spec, frames[:, :crop_h, :crop_w, :].contiguous()
 
 
@@ -152,7 +165,7 @@ def iter_video_clips_fixed_scheme(
 
 def preprocess_clip_uint8(frames_uint8, out_h, out_w, mode, pad_h, pad_w, dtype):
     """``[T, H, W, 3]`` uint8 (CUDA) -> ``[1, T, 3, out_h+pad_h, out_w+pad_w]``
-    float in [0, 1]. Resizing and padding run on the GPU."""
+    float in [0, 1]. Resizing and padding (edge replication) run on the GPU."""
     frames = frames_uint8.permute(0, 3, 1, 2).contiguous().to(dtype=dtype)
     _, _, h, w = frames.shape
     if (h, w) != (out_h, out_w):
@@ -162,7 +175,9 @@ def preprocess_clip_uint8(frames_uint8, out_h, out_w, mode, pad_h, pad_w, dtype)
             frames = F.interpolate(frames, size=(out_h, out_w), mode=mode)
     frames = frames / 255.0
     if pad_h > 0 or pad_w > 0:
-        frames = F.pad(frames, (0, pad_w, 0, pad_h), mode="constant", value=0)
+        # Repeat the edge pixels (the original release padded with zeros, which
+        # leaves dark artifacts in the last rows / columns of the output).
+        frames = F.pad(frames, (0, pad_w, 0, pad_h), mode="replicate")
     return frames.unsqueeze(0)
 
 

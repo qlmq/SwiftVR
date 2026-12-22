@@ -62,11 +62,11 @@ Single H100, causal streaming, 24 frames.
 git clone https://github.com/H-oliday/SwiftVR.git
 cd SwiftVR
 
-conda create -n swiftvr python=3.10 -y
+conda create -n swiftvr python=3.13 -y
 conda activate swiftvr
 
-# Install PyTorch matching your CUDA toolkit first, e.g. CUDA 12.4:
-pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cu124
+# Install PyTorch matching your CUDA toolkit first, e.g. CUDA 13.2:
+pip install torch==2.16.0 torchvision==0.29.2 --index-url https://download.pytorch.org/whl/cu132
 
 # Install SwiftVR (editable) and its dependencies:
 pip install -e .
@@ -77,6 +77,7 @@ pip install -e .
 
 * **Server:** single H100-80G reproduces the QHD/4K numbers above.
 * **Consumer:** single RTX 5090 reaches ≈26 FPS at 1080p with the *same checkpoint* (default PyTorch SDPA path, bfloat16, causal chunk protocol).
+* **16 GB GPUs:** with the default settings, 1080p and 4K output run on a 16 GB card (RTX 4070 Ti SUPER: about 11.5 GiB of VRAM at 1080p and 13.2 GiB at 4K for the whole process). The autoencoder works within `--vae-budget` and, above 1080p, the DiT blocks run their per-token parts in chunks (`--dit-token-chunk`); neither changes the arithmetic.
 * No hardware-specific retraining or kernel rewrite is required on any platform.
 
 </details>
@@ -152,6 +153,18 @@ python scripts/inference.py \
 ```
 
 Use `--png` to write a PNG sequence.
+
+Every input frame is restored and written: the end of the clip is padded to
+4k + 1 frames with its last frame (the padding is not written), and the output
+keeps the input size times the scale (it is processed padded to a multiple of 32
+with the edge pixels repeated, then cropped).
+
+Memory options (they do not change the result):
+
+* `--vae-budget MiB` (default 256): work memory of the autoencoder per step.
+  `0` encodes / decodes whole chunks at once, as the first release did.
+* `--dit-token-chunk N` (default: 2048 above 1080p, else off): run the norms,
+  modulation, projections and FFN of each DiT block N tokens at a time. `0` = off.
 
 ## 📁 Repository Structure
 

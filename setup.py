@@ -23,7 +23,7 @@ setup(
     long_description=_long_description,
     long_description_content_type="text/markdown",
     packages=find_packages(include=["swiftvr", "swiftvr.*"]),
-    python_requires=">=3.10",
+    python_requires=">=3.12",
     install_requires=_read_requirements(),
     license="Apache-2.0",
 )

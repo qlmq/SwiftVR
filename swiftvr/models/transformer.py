@@ -184,7 +184,7 @@ class _WindowIndexCache:
 
 
 class _WindowRuntimeMeta:
-    __slots__ = ("lin_flat", "owner_pos", "Nw", "Lw", "THW")
+    __slots__ = ("lin_flat", "owner_pos", "Nw", "Lw", "THW", "_scatter")
 
     def __init__(self, lin_flat, owner_pos, Nw, Lw, THW):
         self.lin_flat = lin_flat
@@ -192,6 +192,24 @@ class _WindowRuntimeMeta:
         self.Nw = Nw
         self.Lw = Lw
         self.THW = THW
+        self._scatter = {}
+
+    def scatter_by_group(self, group: int):
+        """For windows taken ``group`` at a time: per group, the tokens it owns
+        and their positions in the group's output (``owner_pos`` split by group)."""
+        if group not in self._scatter:
+            span = group * self.Lw
+            g_of = self.owner_pos // span
+            order = torch.argsort(g_of, stable=True)
+            n_groups = (self.Nw + group - 1) // group
+            counts = torch.bincount(g_of, minlength=n_groups).tolist()
+            parts, start = [], 0
+            for gi, n in enumerate(counts):
+                dst = order[start:start + n]
+                parts.append((dst, self.owner_pos[dst] - gi * span))
+                start += n
+            self._scatter[group] = parts
+        return self._scatter[group]
 
 
 class _WindowRuntimeMetaCache:
@@ -266,6 +284,21 @@ def _release_input_storage(t: torch.Tensor) -> None:
             t.untyped_storage().resize_(0)
     except Exception:
         pass
+
+
+class _RowSource:
+    """Rows of an attention input made on demand from ``src`` by ``fn`` (a
+    per-token function), so that the whole input never exists at once."""
+
+    def __init__(self, src: torch.Tensor, fn):
+        self.src, self.fn = src, fn
+        self.shape, self.device, self.dtype = src.shape, src.device, src.dtype
+
+    def rows(self, s: int, e: int) -> torch.Tensor:
+        return self.fn(self.src[:, s:e])
+
+    def materialize(self) -> torch.Tensor:
+        return self.fn(self.src)
 
 
 def _get_qkv_projections(attn, hidden_states, encoder_hidden_states):
@@ -530,6 +563,12 @@ class WanShiftWindow2DInferProcessor:
         Hn = attn.heads
         Dh = attn.inner_dim // Hn
 
+        chunk = getattr(attn, "token_chunk", None)
+        if chunk and K > chunk and getattr(attn, "fused_projections", False):
+            return self._chunked(attn, hidden_states, rotary_emb, meta, chunk)
+        if isinstance(hidden_states, _RowSource):
+            hidden_states = hidden_states.materialize()
+
         query, key, value = _get_qkv_projections(attn, hidden_states, None)
         _release_input_storage(hidden_states)
         del hidden_states
@@ -560,6 +599,62 @@ class WanShiftWindow2DInferProcessor:
         if attn.training and isinstance(attn.to_out[1], nn.Dropout) and attn.to_out[1].p > 0.0:
             out = attn.to_out[1](out)
         return out
+
+    @staticmethod
+    def _chunked(attn, hidden_states, rotary_emb, meta, chunk):
+        """The same computation with less memory: projections, norms and RoPE run
+        ``chunk`` tokens at a time, and the windows a group at a time.
+        ``hidden_states`` may be a ``_RowSource``."""
+        B, K, _ = hidden_states.shape
+        Nw, Lw = meta.Nw, meta.Lw
+        Hn = attn.heads
+        Dh = attn.inner_dim // Hn
+
+        lazy = isinstance(hidden_states, _RowSource)
+        query = torch.empty(B, K, Hn, Dh, device=hidden_states.device, dtype=hidden_states.dtype)
+        key = torch.empty_like(query)
+        value = torch.empty_like(query)
+        for s in range(0, K, chunk):
+            e = min(K, s + chunk)
+            rows = hidden_states.rows(s, e) if lazy else hidden_states[:, s:e]
+            q, k, v = attn.to_qkv(rows).chunk(3, dim=-1)
+            del rows
+            q = attn.norm_q(q).unflatten(2, (Hn, Dh))
+            k = attn.norm_k(k).unflatten(2, (Hn, Dh))
+            if rotary_emb is not None:
+                cos, sin = (r[:, s:e] if r.shape[1] == K else r for r in rotary_emb)
+                q = _apply_rotary_emb_inplace(q, cos, sin)
+                k = _apply_rotary_emb_inplace(k, cos, sin)
+            query[:, s:e] = q
+            key[:, s:e] = k
+            value[:, s:e] = v.unflatten(2, (Hn, Dh))
+            del q, k, v
+        if not lazy:
+            _release_input_storage(hidden_states)
+        del hidden_states
+
+        # Each token takes the output of the window that owns it (as
+        # index_select(o_flat, 1, owner_pos) does), written group by group.
+        out = query.new_empty(B, K, Hn, Dh)
+        group = max(1, chunk // Lw)
+        for gi, g0 in enumerate(range(0, Nw, group)):
+            g1 = min(Nw, g0 + group)
+            idx = meta.lin_flat[g0 * Lw:g1 * Lw]
+            qg = torch.index_select(query, 1, idx).view(B * (g1 - g0), Lw, Hn, Dh)
+            kg = torch.index_select(key, 1, idx).view(B * (g1 - g0), Lw, Hn, Dh)
+            vg = torch.index_select(value, 1, idx).view(B * (g1 - g0), Lw, Hn, Dh)
+            o = _dense_attn(qg, kg, vg).reshape(B, (g1 - g0) * Lw, Hn, Dh)
+            del qg, kg, vg
+            dst, src = meta.scatter_by_group(group)[gi]
+            out.index_copy_(1, dst, torch.index_select(o, 1, src))
+            del o
+        del query, key, value
+
+        out = out.reshape(B, K, Hn * Dh)
+        res = out.new_empty(B, K, attn.to_out[0].out_features)
+        for s in range(0, K, chunk):
+            res[:, s:s + chunk] = attn.to_out[0](out[:, s:s + chunk])
+        return res
 
 
 # --------------------------------------------------------------------------- #
@@ -673,8 +768,44 @@ class WanTransformerBlock(nn.Module):
         self.ffn = FeedForward(dim, inner_dim=ffn_dim, activation_fn="gelu-approximate")
         self.norm3 = FP32LayerNorm(dim, eps, elementwise_affine=False)
         self.scale_shift_table = nn.Parameter(torch.randn(1, 6, dim) / dim ** 0.5)
+        # Sequences longer than this run their per-token parts (norms, modulation,
+        # FFN) this many tokens at a time to bound the memory. None: never.
+        self.token_chunk: Optional[int] = None
 
     def forward(self, hidden_states, encoder_hidden_states, temb, rotary_emb):
+        chunk = self.token_chunk
+        if chunk and hidden_states.shape[1] > chunk and temb.ndim != 4:
+            return self._forward_chunked(hidden_states, encoder_hidden_states, temb, rotary_emb, chunk)
+        return self._forward_full(hidden_states, encoder_hidden_states, temb, rotary_emb)
+
+    def _forward_chunked(self, hidden_states, encoder_hidden_states, temb, rotary_emb, chunk):
+        """Same as ``_forward_full``, with the per-token parts run ``chunk`` tokens
+        at a time (the modulation is shared by all tokens here)."""
+        h_dtype = hidden_states.dtype
+        mods = (self.scale_shift_table + temb.float()).to(h_dtype)
+        shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = mods.chunk(6, dim=1)
+        n = hidden_states.shape[1]
+
+        # The self-attention makes its input (norm1 + modulation) chunk by chunk.
+        x = _RowSource(hidden_states, lambda h: self.norm1(h).mul_(1.0 + scale_msa).add_(shift_msa))
+        attn_output = self.attn1(x, None, None, rotary_emb)
+        del x
+        hidden_states.addcmul_(attn_output, gate_msa)
+        del attn_output
+
+        for s in range(0, n, chunk):
+            h = hidden_states[:, s:s + chunk]
+            h.add_(self.attn2(self.norm2(h), encoder_hidden_states, None, None))
+            del h
+
+        for s in range(0, n, chunk):
+            h = hidden_states[:, s:s + chunk]
+            ff_output = self.ffn(self.norm3(h).mul_(1.0 + c_scale_msa).add_(c_shift_msa))
+            h.addcmul_(ff_output, c_gate_msa)
+            del ff_output, h
+        return hidden_states
+
+    def _forward_full(self, hidden_states, encoder_hidden_states, temb, rotary_emb):
         h_dtype = hidden_states.dtype
 
         if temb.ndim == 4:
@@ -797,6 +928,16 @@ class WanTransformer3DModel(
         _WindowIndexCache.clear()
         _WindowRuntimeMetaCache.clear()
         self.eval()
+
+    def set_token_chunk(self, chunk: Optional[int]):
+        """Run the per-token parts of each block ``chunk`` tokens at a time for
+        longer sequences (None: never). Bounds the activation memory at high
+        resolutions; the arithmetic per token is the same."""
+        self.token_chunk = chunk
+        for blk in self.blocks:
+            underlying = getattr(blk, "_orig_mod", blk)
+            underlying.token_chunk = chunk
+            underlying.attn1.token_chunk = chunk
 
     @torch.inference_mode()
     def forward(self, hidden_states, timestep, encoder_hidden_states,
