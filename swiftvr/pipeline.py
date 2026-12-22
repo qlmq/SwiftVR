@@ -15,9 +15,9 @@ from pathlib import Path
 from typing import Optional, Tuple
 
 import torch
-from safetensors.torch import load_file
 
 from .models import ReAE, WanTransformer3DModel
+from .weights import load_safetensors, safetensors_without_mmap
 from .streaming import StreamingTAE, StreamingDiT
 from .io import (
     get_video_info,
@@ -93,8 +93,11 @@ class SwiftVRPipeline:
         root = Path(checkpoint_dir)
 
         reae = ReAE(str(root / reae_filename))
-        transformer = WanTransformer3DModel.from_pretrained(str(root), subfolder=transformer_subfolder)
-        prompt_emb = load_file(str(root / prompt_embedding_filename))["prompt_emb"][0]
+        # Without safetensors' memory map (see ``weights``): it crashed the load
+        # on Windows when the system commit ran short.
+        with safetensors_without_mmap():
+            transformer = WanTransformer3DModel.from_pretrained(str(root), subfolder=transformer_subfolder)
+        prompt_emb = load_safetensors(root / prompt_embedding_filename)["prompt_emb"][0]
 
         pipe = cls(reae, transformer, prompt_emb, upscale_mode=upscale_mode)
         if device is not None or dtype is not None:

@@ -8,7 +8,8 @@ space and the DiT latent space. The memory-block topology is adapted from TAEHV
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from safetensors.torch import load_file
+
+from ..weights import load_safetensors
 
 
 def conv(n_in, n_out, **kwargs):
@@ -153,4 +154,4 @@ class ReAE(nn.Module):
         )
 
         if checkpoint_path is not None:
-            self.load_state_dict(load_file(checkpoint_path, device="cpu"), strict=True)
+            self.load_state_dict(load_safetensors(checkpoint_path), strict=True)

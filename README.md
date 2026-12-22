@@ -23,6 +23,12 @@ on a 16 GB GPU and to be used as a task of a video processing queue.
 * **Errors end the run.** An exception in any pipeline thread (reader, H2D, GPU,
   writer) is re-raised in the main thread and the process exits with code 1,
   instead of blocking on a full queue with the GPU memory held.
+* **The weights are read, not memory-mapped.** `swiftvr/weights.py` reads the
+  checkpoints into ordinary memory, a few threads at a time. On Windows,
+  safetensors' memory map needed twice the transformer's size (37 GiB) of free
+  system commit for a moment and crashed with an access violation when there
+  was less. Loading takes as long as before (the map read the file later,
+  while the model moved to the GPU).
 * **Every frame is kept.** The end of the clip is padded to 4k + 1 frames with
   its last frame and the padding is not written (the original dropped up to 3
   frames). Image folders are read whole.
