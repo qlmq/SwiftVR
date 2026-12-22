@@ -12,10 +12,13 @@ and the others of ``swiftvr/encoding.py``, the same as the RelayVSR and ReCaVSR 
 with none given, libx265 CRF 20 8-bit 4:2:0 as before, now tagged BT.709) instead of
 ``--quality``, ``--save-format`` and ``--ffmpeg-preset``; ``--progress-json`` (progress
 lines for a front end, and "cancel" on stdin); the arguments, the input and the encoder
-are checked before PyTorch and the models load.
+are checked before PyTorch and the models load; ``--height`` (the output size from a
+height, as in the RelayVSR and ReCaVSR forks); ``--dit-linear int8`` and
+``--decoder-fusion`` (faster; the output changes slightly).
 """
 
 import argparse
+import importlib.util
 import os
 import sys
 import time
@@ -30,7 +33,7 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 # that --help, a wrong argument and a cancel right after the start are quick.
 from swiftvr.color import probe_colors  # noqa: E402
 from swiftvr.encoding import VideoEncoder, add_video_encoder_args  # noqa: E402
-from swiftvr.media import frame_rate, output_file, probe_input  # noqa: E402
+from swiftvr.media import frame_rate, output_file, probe_input, size_for_height  # noqa: E402
 from swiftvr.progress import (  # noqa: E402
     CANCELED_EXIT_CODE,
     PROGRESS_PREFIX,
@@ -56,9 +59,14 @@ def build_parser():
                         "or a directory for <input name>.mp4 (with --png: the PNG directory).")
     p.add_argument("--checkpoint", required=True, help="Checkpoint directory (see README layout).")
 
-    p.add_argument("--resolution", type=str, default=None,
-                   help="Output resolution as WxH (e.g. 1920x1080). Overrides --upscale.")
-    p.add_argument("--upscale", type=int, default=4, help="Upscale factor when --resolution is unset.")
+    size = p.add_mutually_exclusive_group()
+    size.add_argument("--resolution", type=str, default=None,
+                      help="Output resolution as WxH (e.g. 1920x1080). Overrides --upscale.")
+    size.add_argument("--height", type=int, default=None,
+                      help="Output height, such as 1080 or 2160; the width follows the input's "
+                           "display aspect ratio, rounded to an even number. Overrides --upscale.")
+    p.add_argument("--upscale", type=int, default=4,
+                   help="Upscale factor when neither --resolution nor --height is given.")
     p.add_argument("--clip-len", type=int, default=24, help="MIDDLE chunk size (multiple of 4).")
     p.add_argument("--dit-overlap", type=int, default=0, help="Temporal overlap (latents) for blending.")
 
@@ -79,6 +87,16 @@ def build_parser():
                         "GPU just before it runs: about 0.31 GiB less VRAM per block, less a "
                         "shared GPU buffer of one block (two above 15 blocks); the same result "
                         "and about the same speed. Default: 10 above 1080p, else 0. 0 = off.")
+    p.add_argument("--dit-linear", choices=["bf16", "int8"], default="bf16",
+                   help="The DiT blocks' linear layers. int8: weights and activations in INT8 "
+                        "(Triton kernels): the DiT about twice as fast and 4 GiB less VRAM; the "
+                        "output changes slightly. Not with --dit-offload-blocks or "
+                        "--torch_compile. Default: bf16 (the original).")
+    p.add_argument("--decoder-fusion", action=argparse.BooleanOptionalAction, default=False,
+                   help="Run the autoencoder decoder's time upsampling (nearest + 3x1x1 Conv3d) "
+                        "as one 1x1 convolution with summed weights: the same formula, decoding "
+                        "20-35%% faster; the output differs by rounding (a little closer "
+                        "to float32 than the original). Default: off (the original).")
     p.add_argument("--attention_backend", type=str, default="auto", choices=["auto", "sdpa", "flash_attn_2", "flash_attn_3", "sageattention", "xformers"],
                     help="Attention backend. 'auto' lets SwiftVR pick the fastest available backend.",)
     p.add_argument("--torch_compile", action="store_true", help="Enable torch.compile. Disabled by default to avoid long recompilation on dynamic paths.",)
@@ -104,6 +122,8 @@ def parse_args(argv=None):
             width = height = 0
         if width < 1 or height < 1:
             parser.error(f"--resolution must be WxH, such as 1920x1080, not {args.resolution}")
+    if args.height is not None and args.height < 1:
+        parser.error("--height must be >= 1")
     if args.upscale < 1:
         parser.error("--upscale must be >= 1")
     if args.clip_len < 4 or args.clip_len % 4:
@@ -116,6 +136,15 @@ def parse_args(argv=None):
         parser.error("--dit-token-chunk must be >= 0")
     if args.dit_offload_blocks is not None and not 0 <= args.dit_offload_blocks <= 30:
         parser.error("--dit-offload-blocks must be from 0 to 30")
+    if args.dit_linear == "int8":
+        if args.dit_offload_blocks:
+            parser.error("--dit-offload-blocks cannot be used with --dit-linear int8")
+        if args.torch_compile:
+            parser.error("--torch_compile cannot be used with --dit-linear int8")
+        if not args.device.startswith("cuda"):
+            parser.error("--dit-linear int8 needs a CUDA --device")
+        if importlib.util.find_spec("triton") is None:
+            parser.error("--dit-linear int8 needs Triton (on Windows: triton-windows)")
     if args.fps is not None:
         try:
             frame_rate(args.fps)
@@ -138,6 +167,8 @@ def main(args):
         encoder.validate(video)
     info = probe_input(args.input, args.fps)
     resolution = _parse_resolution(args.resolution)
+    if args.height is not None:
+        resolution = size_for_height(info, args.height)
     out_w, out_h = resolution or (info.width * args.upscale, info.height * args.upscale)
     if video is not None:
         if Path(video).resolve() == Path(args.input).resolve():
@@ -168,6 +199,8 @@ def main(args):
         args.checkpoint, device=args.device, dtype=args.dtype,
         attention_backend=args.attention_backend,
         torch_compile=args.torch_compile)
+    pipe.set_dit_linear(args.dit_linear)
+    pipe.set_decoder_fusion(args.decoder_fusion)
 
     def on_temporary(path):
         emit_progress(emit, "temporary", path=str(path))

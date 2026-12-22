@@ -37,6 +37,20 @@ on a 16 GB GPU and to be used as a task of a video processing queue.
   * The DiT is about 10% faster at 1080p (3% at 4K): bfloat16 layer norms no
     longer go through float32 copies (the result is the same to the bit), and
     the token sequence is contiguous.
+* **Faster options that change the output slightly** (off by default):
+  * `--dit-linear int8`: the DiT blocks' linear layers in INT8 (weights per output
+    channel, activations per token, Triton kernels adapted from the ReCaVSR fork;
+    the modulated layer norms in front of them run inside the quantizing kernel).
+    The DiT is about twice as fast, and its weights take 5.4 GiB instead of
+    9.4 GiB, so no blocks need to stay in CPU memory at 4K.
+  * `--decoder-fusion`: the decoder's temporal upsampling (nearest neighbour, then a
+    3×1×1 convolution) as one 1×1 convolution with the taps summed in float32: the
+    same formula, decoding 20–35% faster, and no cuDNN autotuning (the same output
+    every run); the output differs by rounding, a little closer to a float32
+    decode than the original's.
+  * Together, clips are about 45% faster at 1080p and 43% at 4K (table below).
+    Against the default output: PSNR 44–50 dB. Against the originals of four
+    1080p clips reduced to a quarter: PSNR within 0.05 dB of the default's.
 * **Errors end the run.** An exception in any pipeline thread (reader, H2D, GPU,
   writer) is re-raised in the main thread and the process exits with code 1,
   instead of blocking on a full queue with the GPU memory held.
@@ -70,19 +84,23 @@ on a 16 GB GPU and to be used as a task of a video processing queue.
   status 130 when `cancel` arrives on stdin, also right after the start (PyTorch is
   imported after the arguments, the input and the encoder are checked). An error
   whose message has several lines ends stderr with a one-line summary.
+* **`--height`**: the output size from a height (such as 1080 or 2160), the width
+  following the input's display aspect ratio, as in the RelayVSR and ReCaVSR forks.
 * Up-to-date dependencies (Python 3.12+, PyTorch 2.16; diffusers is no longer
   needed), and tests for the above in `tests/`.
 
 ## Installation
 
-Python 3.12 or newer (tested with 3.15.2) and an NVIDIA GPU. For example with
+Python 3.12 or newer (tested with 3.14.10) and an NVIDIA GPU. `--dit-linear int8`
+needs Triton (triton-windows on Windows, in `requirements.txt`), which does not
+work with Python 3.15 on Windows yet. For example with
 [uv](https://docs.astral.sh/uv/):
 
 ```bash
 git clone https://github.com/qlmq/SwiftVR.git
 cd SwiftVR
 
-uv venv --python 3.15 .venv
+uv venv --python 3.14 .venv
 # PyTorch with CUDA first (CUDA 13.2 builds):
 uv pip install --python .venv/Scripts/python.exe torch==2.16.0 torchvision==0.29.2 \
   --index-url https://download.pytorch.org/whl/cu132
@@ -116,6 +134,17 @@ The output is `--output` when it ends with .mp4, .mov or .mkv, else
 `<input name>.mp4` in that folder. `--png` writes a PNG sequence instead of a
 video. `python scripts/inference.py --help` lists all options.
 
+The output size is the input's times `--upscale` (default 4), or `--resolution WxH`,
+or `--height H` (the width follows the input's display aspect ratio, rounded to an
+even number).
+
+Faster, with a slightly different output (both off by default):
+
+* `--dit-linear int8`: INT8 linear layers in the DiT. Needs CUDA and Triton; not
+  with `--dit-offload-blocks` or `--torch_compile`. The first run compiles the
+  kernels (about 5 s more for the first clip), then Triton's cache has them.
+* `--decoder-fusion`: the decoder's temporal upsampling as one convolution.
+
 Output encoding (the same options as the RelayVSR and ReCaVSR forks):
 
 * `--video-codec` (default libx265), `--video-preset`, `--video-quality` (CRF, or
@@ -140,18 +169,21 @@ encode, DiT and decode steps of each clip.
 
 ## Memory and speed
 
-RTX 4070 Ti SUPER (16 GB), default settings (`--upscale 4`, `--clip-len 24`,
-bfloat16, PyTorch SDPA):
+RTX 4070 Ti SUPER (16 GB), `--upscale 4`, `--clip-len 24`, bfloat16, PyTorch SDPA;
+"INT8 + fusion" is `--dit-linear int8 --decoder-fusion`:
 
-| Output | Steady speed (GPU, 24-frame clips) | VRAM of the process (nvidia-smi) |
-| --- | --- | --- |
-| 1920×1080 (from 480×270) | ≈2.3 s per clip ≈ 10.3 FPS | ≈11.5 GiB |
-| 3840×2160 (from 960×540) | ≈9.6 s per clip ≈ 2.5 FPS | ≈10.7 GiB |
+| Output | Settings | Steady speed (GPU, 24-frame clips) | PyTorch peak (allocated / reserved) | VRAM of the process (nvidia-smi) |
+| --- | --- | --- | --- | --- |
+| 1920×1080 (from 480×270) | default | ≈2.33 s per clip ≈ 10.3 FPS | 10.6 / 11.2 GiB | ≈11.1 GiB |
+| 1920×1080 (from 480×270) | INT8 + fusion | ≈1.29 s per clip ≈ 18.6 FPS | 6.4 / 7.5 GiB | ≈9.8 GiB (while loading) |
+| 3840×2160 (from 960×540) | default | ≈9.6 s per clip ≈ 2.5 FPS | 9.7 / 10.5 GiB | ≈10.7 GiB |
+| 3840×2160 (from 960×540) | INT8 + fusion | ≈5.5 s per clip ≈ 4.3 FPS | 8.2 / 9.6 GiB | ≈9.8 GiB |
 
-The first clip is slower (about 3.8 s at 1080p, 12 s at 4K), and starting
-(imports and loading the model) takes about 6 s. A 95-frame 1080p clip takes
-about 21 s from start to finish (35 s before the speed-ups), a 61-frame 4K clip
-about 46 s (60 s).
+The first clip is slower (about 3.7 s at 1080p and 12.3 s at 4K by default, 2.0 s
+and 7.0 s with INT8 + fusion), and starting (imports and loading the model) takes
+about 6 s. From start to finish, a 95-frame 1080p clip takes about 21 s by default
+(35 s before the speed-ups) and 16 s with INT8 + fusion, a 61-frame 4K clip about
+44 s (60 s) and 30 s.
 
 ## Tests
 

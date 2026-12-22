@@ -124,6 +124,10 @@ class SwiftVRPipeline:
     def to(self, device=None, dtype=None, *, attention_backend="auto", torch_compile=False):
         """Move the models to ``device``/``dtype`` and prepare them for inference
         (fused projections + shifted-window self-attention, once)."""
+        int8 = getattr(self.transformer, "linear_int8", False)
+        if int8 and ((device is not None and torch.device(device) != self.device)
+                     or (dtype is not None and _as_dtype(dtype) != self.dtype)):
+            raise ValueError("The DiT has INT8 linear layers: it cannot be moved or cast.")
         if device is not None:
             self.device = torch.device(device)
         if dtype is not None:
@@ -143,7 +147,30 @@ class SwiftVRPipeline:
                 use_torch_compile=torch_compile,
                 compile_mode="default")
             self._prepared = True
-        self.transformer.to(self.device, self.dtype).eval()
+        if not int8:  # already there; a cast would also turn its FP32 scales to bf16
+            self.transformer.to(self.device, self.dtype)
+        self.transformer.eval()
+        return self
+
+    def set_dit_linear(self, kind: str = "bf16"):
+        """``"int8"``: the DiT blocks' linear layers in INT8 (``WanTransformer3DModel.
+        set_linear_int8``; after ``to`` on CUDA, needs Triton): about twice as fast and
+        4 GiB less VRAM, the output changes slightly, and no blocks are kept in CPU
+        memory. ``"bf16"``: the model's own layers (the default; cannot undo int8)."""
+        if kind == "int8":
+            if self.device.type != "cuda":
+                raise ValueError("INT8 linear layers need the pipeline on CUDA.")
+            self.transformer.set_linear_int8()
+        elif kind != "bf16":
+            raise ValueError(f"Unknown DiT linear layers {kind!r} (bf16 or int8).")
+        elif getattr(self.transformer, "linear_int8", False):
+            raise ValueError("The DiT's INT8 linear layers cannot be undone.")
+        return self
+
+    def set_decoder_fusion(self, enabled: bool = True):
+        """Fused time upsampling in the ReAE decoder (``ReAE.set_decoder_fusion``):
+        faster decoding, the output differs by rounding."""
+        self.reae.set_decoder_fusion(enabled)
         return self
 
     # ------------------------------------------------------------------ #
@@ -205,8 +232,8 @@ class SwiftVRPipeline:
         the per-token parts of the DiT blocks that many tokens at a time (None:
         automatic, only above 1080p; 0: never). ``dit_offload_blocks`` keeps that
         many DiT blocks in CPU memory, copied to the GPU as they run (None:
-        automatic, DIT_OFFLOAD_BLOCKS above 1080p on CUDA; 0: never). Neither
-        changes the result.
+        automatic, DIT_OFFLOAD_BLOCKS above 1080p on CUDA without INT8 linear layers
+        (``set_dit_linear``); 0: never). Neither changes the result.
 
         The video is encoded with ``encoder`` (an ``encoding.VideoEncoder``; None: its
         defaults, libx265 CRF 20 8-bit 4:2:0 as the original command line; the
@@ -238,7 +265,8 @@ class SwiftVRPipeline:
         if hasattr(self.transformer, "set_token_chunk"):
             self.transformer.set_token_chunk(dit_token_chunk or None)
         if dit_offload_blocks is None:
-            dit_offload_blocks = DIT_OFFLOAD_BLOCKS if above_1080p else 0
+            dit_offload_blocks = (DIT_OFFLOAD_BLOCKS if above_1080p
+                                  and not getattr(self.transformer, "linear_int8", False) else 0)
         if self.device.type != "cuda":
             dit_offload_blocks = 0
         if hasattr(self.transformer, "set_block_offload"):

@@ -10,7 +10,8 @@ numpy==2.5.5
 pillow==13.0.0
 einops==0.8.2
 
-# Optional: Triton for --torch_compile (Windows: triton-windows)
+# Triton for --dit-linear int8 and --torch_compile (Windows: triton-windows, which
+# does not work with Python 3.15 yet: its bundled C compiler fails on Python.h).
 triton-windows==3.9.0.post30; sys_platform == "win32"
 
 # Video I/O: PyAV reads the input and encodes the output (its wheels bundle FFmpeg

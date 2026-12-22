@@ -988,6 +988,18 @@ class WanTransformerBlock(nn.Module):
         # Sequences longer than this run their per-token parts (norms, modulation,
         # FFN) this many tokens at a time to bound the memory. None: never.
         self.token_chunk: Optional[int] = None
+        # INT8 linear layers (``kernels.int8_linear.quantize_block``): the modulated
+        # norms before them make their INT8 input in the same kernel.
+        self.int8_linear = False
+
+    def _modulated(self, norm, hidden_states, scale, shift):
+        """``norm(hidden_states) * (1 + scale) + shift``, or with INT8 linear layers
+        the same in float32, quantized for them."""
+        if self.int8_linear and scale.numel() == hidden_states.shape[-1]:
+            from ..kernels.int8_linear import quantize
+            return quantize(hidden_states, (norm.eps, (1.0 + scale.float()).reshape(-1),
+                                            shift.float().reshape(-1)))
+        return norm(hidden_states).mul_(1.0 + scale).add_(shift)
 
     def forward(self, hidden_states, encoder_hidden_states, temb, rotary_emb):
         chunk = self.token_chunk
@@ -1004,7 +1016,7 @@ class WanTransformerBlock(nn.Module):
         n = hidden_states.shape[1]
 
         # The self-attention makes its input (norm1 + modulation) chunk by chunk.
-        x = _RowSource(hidden_states, lambda h: self.norm1(h).mul_(1.0 + scale_msa).add_(shift_msa))
+        x = _RowSource(hidden_states, lambda h: self._modulated(self.norm1, h, scale_msa, shift_msa))
         attn_output = self.attn1(x, None, None, rotary_emb)
         del x
         hidden_states.addcmul_(attn_output, gate_msa)
@@ -1017,7 +1029,7 @@ class WanTransformerBlock(nn.Module):
 
         for s in range(0, n, chunk):
             h = hidden_states[:, s:s + chunk]
-            ff_output = self.ffn(self.norm3(h).mul_(1.0 + c_scale_msa).add_(c_shift_msa))
+            ff_output = self.ffn(self._modulated(self.norm3, h, c_scale_msa, c_shift_msa))
             h.addcmul_(ff_output, c_gate_msa)
             del ff_output, h
         return hidden_states
@@ -1035,7 +1047,7 @@ class WanTransformerBlock(nn.Module):
             shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = mods.chunk(6, dim=1)
 
         attn_output = self.attn1(
-            self.norm1(hidden_states).mul_(1.0 + scale_msa).add_(shift_msa), None, None, rotary_emb)
+            self._modulated(self.norm1, hidden_states, scale_msa, shift_msa), None, None, rotary_emb)
         hidden_states.addcmul_(attn_output, gate_msa)
         del attn_output
 
@@ -1043,7 +1055,7 @@ class WanTransformerBlock(nn.Module):
         hidden_states.add_(attn_output)
         del attn_output
 
-        ff_output = self.ffn(self.norm3(hidden_states).mul_(1.0 + c_scale_msa).add_(c_shift_msa))
+        ff_output = self.ffn(self._modulated(self.norm3, hidden_states, c_scale_msa, c_shift_msa))
         hidden_states.addcmul_(ff_output, c_gate_msa)
         del ff_output
 
@@ -1246,13 +1258,38 @@ class WanTransformer3DModel(nn.Module):
             underlying.token_chunk = chunk
             underlying.attn1.token_chunk = chunk
 
+    @property
+    def linear_int8(self) -> bool:
+        return any(getattr(getattr(blk, "_orig_mod", blk), "int8_linear", False)
+                   for blk in self.blocks)
+
+    def set_linear_int8(self):
+        """Replace the blocks' linear layers (all but cross-attention's key and value,
+        which run once per video) with INT8 ones (``kernels.int8_linear``, ``--dit-linear
+        int8``): weights quantized per output channel, activations per token, the
+        products in INT8. The DiT about twice as fast and 4 GiB less VRAM; the output
+        changes slightly. Needs the model on CUDA and Triton; cannot be undone, and the
+        model must not be moved or cast afterwards. Added in this fork."""
+        if self.linear_int8:
+            return
+        if self.block_offload:
+            raise ValueError("INT8 linear layers cannot be used with blocks kept in CPU memory.")
+        from ..kernels.int8_linear import quantize_block
+
+        for blk in self.blocks:
+            quantize_block(getattr(blk, "_orig_mod", blk))
+        torch.cuda.empty_cache()  # the replaced BF16 weights
+
     def set_block_offload(self, count: int):
         """Keep ``count`` of the blocks (evenly spaced) in pinned CPU memory and
         copy each to the GPU just before it runs (``offload.BlockOffloader``):
-        less VRAM, the same result. 0: all on the GPU. Needs the model on CUDA."""
+        less VRAM, the same result. 0: all on the GPU. Needs the model on CUDA.
+        Not with INT8 linear layers (``set_linear_int8``)."""
         from .offload import BlockOffloader, spread_indices
 
         count = max(0, min(int(count or 0), len(self.blocks)))
+        if count and self.linear_int8:
+            raise ValueError("Blocks cannot be kept in CPU memory with INT8 linear layers.")
         current = getattr(self, "_block_offloader", None)
         if current is not None and current.count == count:
             return

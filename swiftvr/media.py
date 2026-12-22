@@ -38,6 +38,15 @@ class InputInfo:
     height: int
     width: int
     fps: Fraction
+    pixel_aspect: Fraction = Fraction(1)  # a pixel's width / height
+
+
+def size_for_height(info: InputInfo, height: int):
+    """(width, height) of an output ``height`` rows high with the input's display
+    aspect ratio in square pixels, the width rounded to an even number (as the
+    ReCaVSR fork's ``--height``)."""
+    width = Fraction(height * info.width, info.height) * info.pixel_aspect
+    return max(2, 2 * math.floor(width / 2 + Fraction(1, 2))), height
 
 
 def _is_valid_image_file(path: Path) -> bool:
@@ -102,11 +111,13 @@ def probe_input(path, fps=None) -> InputInfo:
         rate = override or stream.average_rate or stream.guessed_rate
         if not rate or not math.isfinite(float(rate)) or rate <= 0:
             rate = FALLBACK_FPS
+        aspect = stream.sample_aspect_ratio
         frames = sum(1 for packet in container.demux(stream)
                      if packet.size and not packet.is_discard)
     if frames <= 0:
         raise ValueError(f"No frames in {path}")
-    return InputInfo(frames, height, width, Fraction(rate))
+    return InputInfo(frames, height, width, Fraction(rate),
+                     Fraction(aspect) if aspect and aspect > 0 else Fraction(1))
 
 
 def iter_video_frames(path) -> Iterator[np.ndarray]:
