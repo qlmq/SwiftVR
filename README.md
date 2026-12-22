@@ -30,6 +30,23 @@ on a 16 GB GPU and to be used as a task of a video processing queue.
   output is the input size times the scale. It is processed padded to a
   multiple of 32 by repeating the edge pixels (the original padded with zeros,
   which darkened the last rows / columns), then cropped.
+* **Output encoders, and the right colors.** `--video-codec` chooses libx265 (the
+  default: CRF 20, 8-bit 4:2:0, as the original wrote), libx264, libsvtav1,
+  hevc_nvenc, h264_nvenc, av1_nvenc (RTX 40 and newer) or lossless ffv1, with
+  `--video-preset`, `--video-quality`, `--video-tune`, `--video-pix-fmt` (10-bit
+  too) and more; they replace `--quality`, `--save-format` and `--ffmpeg-preset`,
+  and are the same as in the RelayVSR and ReCaVSR forks (`swiftvr/encoding.py`).
+  The output can be .mp4, .mov or .mkv. Videos are read with PyAV in their own
+  color matrix and range, and written as BT.709 limited range, tagged (the original
+  read everything as BT.601 with decord and wrote untagged BT.601, which players
+  show as BT.709 at HD sizes). The video is written to a temporary file next to the
+  output, which replaces the output only when complete. The encoder is tried on a
+  small frame before the model loads.
+* **For a front end (Migaki):** `--progress-json` prints progress lines
+  (`@@progress {json}`: start, temporary, chunk per clip, done) and stops with exit
+  status 130 when `cancel` arrives on stdin, also right after the start (PyTorch is
+  imported after the arguments, the input and the encoder are checked). An error
+  whose message has several lines ends stderr with a one-line summary.
 * Up-to-date dependencies (Python 3.12+, PyTorch 2.16), and CPU tests for the
   above in `tests/test_streaming.py`.
 
@@ -72,8 +89,17 @@ python scripts/inference.py \
   --upscale 4
 ```
 
-`--png` writes a PNG sequence instead of an mp4. `python scripts/inference.py
---help` lists all options.
+The output is `--output` when it ends with .mp4, .mov or .mkv, else
+`<input name>.mp4` in that folder. `--png` writes a PNG sequence instead of a
+video. `python scripts/inference.py --help` lists all options.
+
+Output encoding (the same options as the RelayVSR and ReCaVSR forks):
+
+* `--video-codec` (default libx265), `--video-preset`, `--video-quality` (CRF, or
+  CQ for NVENC; lower is better), `--video-tune`, `--video-pix-fmt` (for example
+  yuv420p10le), `--video-threads`.
+* `--x265-params`, `--x264-params`, `--svtav1-params` (`key=value:...`) and
+  `--nvenc-options` (`-name value ...`) for the encoder's own settings.
 
 Memory options (they do not change the result):
 

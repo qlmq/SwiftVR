@@ -14,7 +14,7 @@ einops==0.8.2
 # Optional: Triton for --torch_compile (Windows: triton-windows)
 triton-windows==3.9.0.post30; sys_platform == "win32"
 
-# Video / image I/O
-decord==0.6.0
-imageio==2.39.0
-imageio-ffmpeg==0.8.2
+# Video I/O: PyAV reads the input and encodes the output (its wheels bundle FFmpeg
+# with libx264, libx265, SVT-AV1, NVENC and FFV1). decord and imageio were used
+# before 2026-12-22.
+av==19.1.0

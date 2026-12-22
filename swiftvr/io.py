@@ -1,32 +1,35 @@
-"""Input/output utilities for SwiftVR: frame reading, GPU preprocessing and writing.
+"""Input/output utilities for SwiftVR: frame reading, GPU preprocessing and the
+output frames.
 
-Supports both video files (read with ``decord``) and image folders, and writes
-either an mp4 (libx265) or a PNG sequence.
+Supports both video files and image folders (``media.py`` reads them; videos with
+PyAV since 2026-12-22, decord before). The video output is ``writer.py``'s (the
+original wrote an mp4 with imageio's libx265); a PNG sequence is written here.
 """
 
 import os
-import math
+import sys
+from fractions import Fraction
 from pathlib import Path
 from typing import Iterator, List, Optional, Tuple
 
 import numpy as np
 import torch
 import torch.nn.functional as F
-import imageio
 from PIL import Image
 
-import decord
-decord.bridge.set_bridge("torch")
-
+from .color import RGB48_WHITE
+from .media import (
+    VIDEO_EXTS,
+    iter_video_frames,
+    list_image_frames,
+    probe_input,
+)
 from .streaming.chunk import ChunkSpec, build_chunk_specs
 
-IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
-VIDEO_EXTS = (".mp4", ".avi", ".mov", ".mkv")
 # The original release dropped the last (n - 1) % 4 frames and cropped the input
 # to a multiple of 8. Now every frame is kept (the tail is padded to 4k + 1 frames
 # with the last frame, and the padding is not written) and the size is kept (the
 # output is padded to a multiple of 32 and cropped back).
-KEEP_MAX_4K1 = False
 CROP_LQ_MULTIPLE = 1
 
 _INTERP_NEEDS_ALIGN = ("linear", "bilinear", "bicubic", "trilinear")
@@ -40,34 +43,9 @@ def is_video_file(filename) -> bool:
 # Frame listing / reading                                                     #
 # --------------------------------------------------------------------------- #
 
-def _is_valid_image_file(path: Path) -> bool:
-    if not path.is_file() or path.name.startswith("."):
-        return False
-    return path.suffix.lower() in IMAGE_EXTS
-
-
-def _numeric_sort_key(path: Path):
-    try:
-        return int(path.stem)
-    except ValueError:
-        return path.name
-
-
-def _max_4k_plus_1_count(n: int) -> int:
-    return ((n - 1) // 4) * 4 + 1 if n > 0 else 0
-
-
 def padded_4k_plus_1_count(n: int) -> int:
     """Smallest 4k + 1 that is at least ``n``."""
     return ((n - 1 + 3) // 4) * 4 + 1 if n > 0 else 0
-
-
-def list_image_frames(folder_path) -> List[Path]:
-    folder = Path(folder_path)
-    frames = sorted((p for p in folder.iterdir() if _is_valid_image_file(p)), key=_numeric_sort_key)
-    if KEEP_MAX_4K1:
-        frames = frames[:_max_4k_plus_1_count(len(frames))]
-    return frames
 
 
 def _crop_size_to_multiple(h: int, w: int, multiple: int) -> Tuple[int, int]:
@@ -77,14 +55,6 @@ def _crop_size_to_multiple(h: int, w: int, multiple: int) -> Tuple[int, int]:
     if crop_h <= 0 or crop_w <= 0:
         raise ValueError(f"Invalid crop: {h}x{w}, multiple={multiple}")
     return crop_h, crop_w
-
-
-def _decord_batch_to_torch(frames):
-    if isinstance(frames, torch.Tensor):
-        return frames
-    if hasattr(frames, "asnumpy"):
-        return torch.from_numpy(frames.asnumpy())
-    return torch.as_tensor(frames)
 
 
 def _read_image_chunk_uint8(paths: List[Path], crop_h: int, crop_w: int) -> torch.Tensor:
@@ -99,29 +69,16 @@ def _read_image_chunk_uint8(paths: List[Path], crop_h: int, crop_w: int) -> torc
     return torch.from_numpy(np.stack(arrs, axis=0)).contiguous()
 
 
-def get_video_info(video_path, fallback_fps=30) -> Tuple[int, int, int, float]:
+def get_video_info(video_path, fallback_fps=30, info=None) -> Tuple[int, int, int, Fraction]:
     """Return (total_frames, lq_height, lq_width, fps) with sizes cropped to a
-    multiple of ``CROP_LQ_MULTIPLE`` (1: not cropped)."""
+    multiple of ``CROP_LQ_MULTIPLE`` (1: not cropped). ``fallback_fps`` is the frame
+    rate of an image folder (a video keeps its own); ``info``: ``probe_input``'s
+    result, when already at hand."""
     path = Path(video_path)
-    if path.is_dir():
-        frames = list_image_frames(path)
-        if not frames:
-            raise ValueError(f"No valid image frames in: {path}")
-        with Image.open(frames[0]) as img:
-            w, h = img.convert("RGB").size
-        crop_h, crop_w = _crop_size_to_multiple(h, w, CROP_LQ_MULTIPLE)
-        return len(frames), crop_h, crop_w, float(fallback_fps)
-
-    vr = decord.VideoReader(uri=path.as_posix())
-    f0 = vr[0]
-    try:
-        fps = float(vr.get_avg_fps())
-    except Exception:
-        fps = float(fallback_fps)
-    if not math.isfinite(fps) or fps <= 0:
-        fps = float(fallback_fps)
-    crop_h, crop_w = _crop_size_to_multiple(f0.shape[0], f0.shape[1], CROP_LQ_MULTIPLE)
-    return len(vr), crop_h, crop_w, fps
+    if info is None:
+        info = probe_input(path, fallback_fps if path.is_dir() else None)
+    crop_h, crop_w = _crop_size_to_multiple(info.height, info.width, CROP_LQ_MULTIPLE)
+    return info.frames, crop_h, crop_w, info.fps
 
 
 def selected_output_frame_names(input_folder) -> List[str]:
@@ -148,15 +105,34 @@ def iter_video_clips_fixed_scheme(
         all_paths = list_image_frames(path)
         for spec in specs:
             yield spec, _read_image_chunk_uint8([all_paths[i] for i in indices(spec)], crop_h, crop_w)
-    else:
-        try:
-            decord.bridge.set_bridge("torch")
-        except Exception:
-            pass
-        vr = decord.VideoReader(uri=path.as_posix())
+        return
+
+    # A video is decoded once, in order (the clips follow each other).
+    wanted = last + 1
+    frames = iter_video_frames(path)
+    read, previous = 0, None
+    try:
         for spec in specs:
-            frames = _decord_batch_to_torch(vr.get_batch(indices(spec)))
-            yield spec, frames[:, :crop_h, :crop_w, :].contiguous()
+            batch = []
+            for _ in range(spec.frame_count):
+                if read < wanted:
+                    rgb = next(frames, None)
+                    if rgb is None:
+                        if previous is None:
+                            raise ValueError(f"No frames could be decoded from {path}")
+                        sys.stderr.write(
+                            f"Warning: {path} decoded to {read} frames, not the {wanted} "
+                            "counted; its last frame is repeated in their place.\n")
+                        sys.stderr.flush()
+                        wanted = read
+                    else:
+                        previous = rgb
+                        read += 1
+                batch.append(previous)
+            clip = torch.from_numpy(np.stack(batch))
+            yield spec, clip[:, :crop_h, :crop_w, :].contiguous()
+    finally:
+        frames.close()
 
 
 # --------------------------------------------------------------------------- #
@@ -202,17 +178,20 @@ def ntchw_to_uint8_frames(video):
     return (video * 255).clamp(0, 255).to(torch.uint8).cpu().numpy()
 
 
-def quality_to_crf(quality: int) -> int:
-    q = max(0, min(100, int(quality)))
-    return int(round((100 - q) * 51 / 100))
-
-
-def open_stream_video_writer(output_path, fps=8, video_format="", preset="", quality=85):
-    extra = ["-preset", str(preset)] if preset else []
-    crf = quality_to_crf(quality)
-    pix = "yuv444p" if video_format == "yuv444p" else "yuv420p"
-    return imageio.get_writer(output_path, fps=fps, codec="libx265", pixelformat=pix,
-                             macro_block_size=None, ffmpeg_params=["-crf", str(crf)] + extra)
+def iter_output_frames(video, high_bit_depth=False):
+    """The frames of a ``[1, T, 3, H, W]`` video in [0, 1] as ``[H, W, 3]`` arrays for
+    ``writer.VideoWriter``: uint8 as the original release made them (``ntchw_to_uint8_frames``),
+    or with ``high_bit_depth`` (a 10-bit output) uint16 with white at ``RGB48_WHITE``, one
+    frame at a time."""
+    if video is None or video.numel() == 0 or video.shape[1] == 0:
+        return
+    if not high_bit_depth:
+        yield from ntchw_to_uint8_frames(video)
+        return
+    for index in range(video.shape[1]):
+        frame = video[0, index].permute(1, 2, 0).to(torch.float32)
+        frame = frame.mul_(RGB48_WHITE).round_().clamp_(0, RGB48_WHITE)
+        yield frame.to(torch.uint16).numpy()
 
 
 def _normalize_png_name(name: str) -> str:

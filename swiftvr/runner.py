@@ -2,28 +2,35 @@
 
 Overlaps host reading, host->device copy, GPU restoration and disk writing on
 separate threads/CUDA streams to maximise sustained throughput.
+
+Since 2026-12-22 the writer stage hands the frames to ``writer.VideoWriter`` (the
+encoders of ``encoding.py``, into a temporary file next to the output that is moved
+into place when the video is complete) and reports each clip it has written.
 """
 
+import contextlib
 import sys
 import time
 import queue
 import threading
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 import os
 
 import torch
 
 from .streaming.chunk import ChunkType
+from .encoding import VideoEncoder
 from .io import (
     iter_video_clips_fixed_scheme,
     preprocess_clip_uint8,
     crop_spatial_padding_ntchw,
-    ntchw_to_uint8_frames,
+    iter_output_frames,
     append_chunk_to_png_dir,
-    open_stream_video_writer,
 )
+from .progress import print_line
+from .writer import VideoWriter
 
 
 def cuda_synchronize():
@@ -130,15 +137,15 @@ def run_pipeline(
     upscale_mode: str,
     source_fps: float,
     png_save: bool,
-    quality: int,
-    save_format: str = "",
-    ffmpeg_preset: str = "",
+    encoder: Optional[VideoEncoder] = None,
     queue_size: int = 3,
     png_frame_names: Optional[List[str]] = None,
     verbose: bool = True,
     source_frames: Optional[int] = None,
     vae_budget: Optional[int] = None,
     release_cache: bool = False,
+    on_temporary: Optional[Callable] = None,
+    on_clip: Optional[Callable] = None,
 ):
     """Restore ``video_path`` chunk by chunk on four threads.
 
@@ -147,6 +154,13 @@ def run_pipeline(
     ``vae_budget`` (bytes, None = no limit) bounds the autoencoder's work memory.
     ``release_cache`` returns the cached CUDA memory between the encode, DiT and
     decode steps (less fragmentation at high resolutions, a little slower).
+
+    The video is encoded with ``encoder`` (None: the defaults, libx265 as the
+    original release) at ``source_fps`` (a Fraction for an exact rate) into a
+    temporary file, whose path goes to ``on_temporary(path)``; it replaces
+    ``final_output_path`` once complete, and is removed after an error or a cancel.
+    ``on_clip(clip index, frames, frames written so far, seconds since the last
+    clip)`` is called (on the writer's thread) after each clip's frames are written.
     """
     source_frames = total_frames if source_frames is None else int(source_frames)
     q_read = queue.Queue(maxsize=max(1, queue_size))
@@ -329,8 +343,9 @@ def run_pipeline(
                 emitted += out_n
                 if verbose:
                     fps = keep / item.timings["gpu"] if item.timings["gpu"] > 0 else 0.0
-                    print(f"  [gpu] {spec.ctype.value:6s} clip {item.clip_idx}: "
-                          f"out={keep}f time={item.timings['gpu']:.3f}s gpu_fps={fps:.2f}")
+                    # One write per line: other threads print too.
+                    print_line(f"  [gpu] {spec.ctype.value:6s} clip {item.clip_idx}: "
+                               f"out={keep}f time={item.timings['gpu']:.3f}s gpu_fps={fps:.2f}")
 
                 if not _put(q_write, item, stop_event):
                     return
@@ -340,7 +355,7 @@ def run_pipeline(
             record_error("gpu", e)
 
     def writer_worker():
-        writer = None
+        last = clock[0]
         try:
             while True:
                 item = _get(q_write, stop_event)
@@ -361,29 +376,23 @@ def run_pipeline(
                             video, png_output_dir, start_idx=frames_state["next_idx"],
                             frame_names=png_frame_names, written_once=png_written_once)
                     else:
-                        if writer is None:
-                            writer = open_stream_video_writer(
-                                final_output_path, fps=source_fps, video_format=save_format,
-                                preset=ffmpeg_preset, quality=quality)
-                        frames = ntchw_to_uint8_frames(video)
-                        if frames is not None:
-                            for frame in frames:
-                                writer.append_data(frame)
-                            n_written = n_consumed = int(frames.shape[0])
+                        for frame in iter_output_frames(video, encoder.high_bit_depth):
+                            if stop_event.is_set():
+                                return
+                            writer.write(frame)  # waits while the encoder is behind
+                            n_written += 1
+                        n_consumed = n_written
                 del video
                 item.rgb_out_cpu = None
 
                 frames_state["next_idx"] += n_consumed
                 frames_state["saved"] += n_written
+                if on_clip is not None:
+                    now = time.perf_counter()
+                    on_clip(item.clip_idx, n_consumed, frames_state["next_idx"], now - last)
+                    last = now
         except BaseException as e:
             record_error("writer", e)
-        finally:
-            if writer is not None:
-                try:
-                    writer.close()
-                except BaseException as e:
-                    if not stage_errors:
-                        record_error("writer", e)
 
     threads = [
         threading.Thread(target=reader_worker, name="reader", daemon=True),
@@ -391,31 +400,46 @@ def run_pipeline(
         threading.Thread(target=gpu_worker, name="gpu", daemon=True),
         threading.Thread(target=writer_worker, name="writer", daemon=True),
     ]
-    t0 = time.perf_counter()
-    for th in threads:
-        th.start()
-    try:
-        # Short timeouts keep the main thread responsive to Ctrl+C (Windows).
-        while any(th.is_alive() for th in threads):
-            for th in threads:
-                th.join(timeout=0.1)
-            if stop_event.is_set():
-                # A stage failed: give the others a moment to leave (a long GPU
-                # call cannot be interrupted); the threads are daemons.
-                deadline = time.perf_counter() + 30.0
-                while any(th.is_alive() for th in threads) and time.perf_counter() < deadline:
-                    for th in threads:
-                        th.join(timeout=0.1)
-                break
-    except BaseException:
-        stop_event.set()
-        raise
-    wall_time = time.perf_counter() - t0
+    writer = None
+    with contextlib.ExitStack() as stack:
+        if not png_save:
+            encoder = (encoder or VideoEncoder()).for_size(out_h, out_w)
+            # Leaving the block without finish() (an error, a cancel) removes the
+            # temporary file.
+            writer = stack.enter_context(
+                VideoWriter(final_output_path, source_fps, encoder, prefix=".swiftvr-"))
+            if on_temporary is not None:
+                on_temporary(writer.temporary)
+        t0 = time.perf_counter()
+        clock = [t0]
+        for th in threads:
+            th.start()
+        try:
+            # Short timeouts keep the main thread responsive to Ctrl+C (Windows).
+            while any(th.is_alive() for th in threads):
+                for th in threads:
+                    th.join(timeout=0.1)
+                if stop_event.is_set():
+                    # A stage failed: give the others a moment to leave (a long GPU
+                    # call cannot be interrupted); the threads are daemons.
+                    deadline = time.perf_counter() + 30.0
+                    while any(th.is_alive() for th in threads) and time.perf_counter() < deadline:
+                        for th in threads:
+                            th.join(timeout=0.1)
+                    break
+        except BaseException:
+            stop_event.set()
+            raise
 
-    if stage_errors:
-        name, exc = stage_errors[0]
-        print(f"[error] pipeline stage '{name}' failed", file=sys.stderr, flush=True)
-        raise exc
+        if stage_errors:
+            name, exc = stage_errors[0]
+            print_line(f"[error] pipeline stage '{name}' failed", sys.stderr)
+            raise exc
+        if writer is not None:
+            # What the encoder still holds; then the file is moved into place
+            # (over an existing one, as the original release wrote it).
+            writer.finish(overwrite=True)
+    wall_time = time.perf_counter() - t0
 
     written = frames_state["saved"] if png_save else frames_state["next_idx"]
     return written, wall_time

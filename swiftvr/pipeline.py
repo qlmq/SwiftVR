@@ -21,6 +21,7 @@ from .models import ReAE, WanTransformer3DModel
 from .streaming import StreamingTAE, StreamingDiT
 from .io import (
     get_video_info,
+    probe_input,
     padded_4k_plus_1_count,
     selected_output_frame_names,
     preprocess_clip_uint8,
@@ -157,15 +158,16 @@ class SwiftVRPipeline:
         upscale: int = 4,
         clip_len: int = 24,
         dit_overlap: int = 0,
-        fps: Optional[float] = None,
-        quality: int = 85,
+        fps=None,
         png_save: bool = False,
-        save_format: str = "",
-        ffmpeg_preset: str = "",
+        encoder=None,
         queue_size: int = 3,
         verbose: bool = True,
         vae_budget_mb: Optional[int] = DEFAULT_VAE_BUDGET_MB,
         dit_token_chunk: Optional[int] = None,
+        info=None,
+        on_temporary=None,
+        on_clip=None,
     ) -> dict:
         """Restore a whole video file or image folder.
 
@@ -177,6 +179,13 @@ class SwiftVRPipeline:
         whole chunks at once, as in the original release). ``dit_token_chunk`` runs
         the per-token parts of the DiT blocks that many tokens at a time (None:
         automatic, only above 1080p; 0: never).
+
+        The video is encoded with ``encoder`` (an ``encoding.VideoEncoder``; None: its
+        defaults, libx265 CRF 20 8-bit 4:2:0 as the original command line; the
+        original ``quality``, ``save_format`` and ``ffmpeg_preset`` arguments are
+        gone) at the input's frame rate, or ``fps`` (a number or a text such as
+        30000/1001). ``info``: ``media.probe_input``'s result for this input, when
+        already at hand. ``on_temporary`` and ``on_clip``: see ``run_pipeline``.
         """
         if clip_len % 4 != 0:
             raise ValueError(f"clip_len must be a multiple of 4, got {clip_len}")
@@ -186,7 +195,9 @@ class SwiftVRPipeline:
         input_path = Path(input_path)
         output_path = Path(output_path)
 
-        raw_total, lq_h, lq_w, src_fps = get_video_info(input_path, fallback_fps=fps or 30)
+        raw_total, lq_h, lq_w, src_fps = get_video_info(
+            input_path, fallback_fps=fps or 30,
+            info=info or probe_input(input_path, fps))
         if raw_total <= 0:
             raise ValueError(f"No frames in {input_path}")
         total_frames = padded_4k_plus_1_count(raw_total)
@@ -224,11 +235,9 @@ class SwiftVRPipeline:
             lq_h=lq_h, lq_w=lq_w,
             out_h=out_h, out_w=out_w, pad_h=pad_h, pad_w=pad_w,
             upscale_mode=self.upscale_mode,
-            source_fps=(fps or src_fps),
+            source_fps=src_fps,
             png_save=png_save,
-            quality=quality,
-            save_format=save_format,
-            ffmpeg_preset=ffmpeg_preset,
+            encoder=encoder,
             queue_size=queue_size,
             png_frame_names=png_frame_names,
             verbose=verbose,
@@ -236,6 +245,8 @@ class SwiftVRPipeline:
             vae_budget=(int(vae_budget_mb) << 20) if vae_budget_mb else None,
             release_cache=(os.environ["SWIFTVR_RELEASE_CACHE"] not in ("", "0")
                            if "SWIFTVR_RELEASE_CACHE" in os.environ else bool(dit_token_chunk)),
+            on_temporary=on_temporary,
+            on_clip=on_clip,
         )
         return {"frames": written, "seconds": wall,
                 "fps": (written / wall if wall > 0 else 0.0),
