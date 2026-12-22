@@ -5,35 +5,249 @@ Hugging Face ``diffusers`` (Apache-2.0). The mask-free shifted-window
 self-attention processor and the multi-backend dense-attention dispatcher are
 specific to SwiftVR; the same checkpoint runs bit-identically across PyTorch SDPA,
 FlashAttention-2/3, SageAttention and xFormers.
+
+The few parts of diffusers 0.43 that the model used (its layers, the config and
+the loading) are reproduced below with the same arithmetic, so the model does
+not import diffusers: that took about 4.4 s of the start-up on Windows (it
+imports ``torch._dynamo``). The output is bit-identical.
 """
 
 from __future__ import annotations
 
+import contextlib
+import functools
+import inspect
+import json
+import logging
 import math
-from typing import Any, Dict, Optional, Tuple, Union
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from diffusers.configuration_utils import ConfigMixin, register_to_config
-from diffusers.loaders import FromOriginalModelMixin, PeftAdapterMixin
-from diffusers.utils import USE_PEFT_BACKEND, logging, scale_lora_layers, unscale_lora_layers
-from diffusers.utils.torch_utils import maybe_allow_in_graph
-from diffusers.models.attention import AttentionMixin, AttentionModuleMixin, FeedForward
-from diffusers.models.attention_dispatch import dispatch_attention_fn
-from diffusers.models.cache_utils import CacheMixin
-from diffusers.models.embeddings import (
-    PixArtAlphaTextProjection,
-    TimestepEmbedding,
-    Timesteps,
-    get_1d_rotary_pos_embed,
-)
-from diffusers.models.modeling_outputs import Transformer2DModelOutput
-from diffusers.models.modeling_utils import ModelMixin
-from diffusers.models.normalization import FP32LayerNorm
+logger = logging.getLogger(__name__)
 
-logger = logging.get_logger(__name__)
+
+# --------------------------------------------------------------------------- #
+# Parts of diffusers 0.43 (Apache-2.0) used by the model                      #
+# --------------------------------------------------------------------------- #
+
+class FP32LayerNorm(nn.LayerNorm):
+    """Layer norm computed in float32, the result in the input's dtype."""
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        origin_dtype = inputs.dtype
+        if (inputs.is_cuda and origin_dtype == torch.bfloat16
+                and all(t is None or t.dtype == origin_dtype for t in (self.weight, self.bias))):
+            # The CUDA kernel computes bfloat16 inputs in float32 as well, in the
+            # same order: bit-identical (checked for 7 to 65280 tokens, with and
+            # without weights), without the float32 copies of the input and the
+            # output (4.6x faster; about 0.1 s per clip at 1080p).
+            return F.layer_norm(inputs, self.normalized_shape, self.weight, self.bias, self.eps)
+        return F.layer_norm(
+            inputs.float(),
+            self.normalized_shape,
+            self.weight.float() if self.weight is not None else None,
+            self.bias.float() if self.bias is not None else None,
+            self.eps,
+        ).to(origin_dtype)
+
+
+class GELU(nn.Module):
+    """A linear layer followed by GELU (``approximate="tanh"`` or ``"none"``)."""
+
+    def __init__(self, dim_in, dim_out, approximate="none", bias=True):
+        super().__init__()
+        self.proj = nn.Linear(dim_in, dim_out, bias=bias)
+        self.approximate = approximate
+
+    def forward(self, hidden_states):
+        return F.gelu(self.proj(hidden_states), approximate=self.approximate)
+
+
+class FeedForward(nn.Module):
+    """``net``: GELU (with its input projection), dropout, output projection."""
+
+    def __init__(self, dim, dim_out=None, mult=4, dropout=0.0, activation_fn="gelu",
+                 inner_dim=None, bias=True):
+        super().__init__()
+        inner_dim = int(dim * mult) if inner_dim is None else inner_dim
+        dim_out = dim if dim_out is None else dim_out
+        approximate = {"gelu": "none", "gelu-approximate": "tanh"}[activation_fn]
+        self.net = nn.ModuleList([
+            GELU(dim, inner_dim, approximate=approximate, bias=bias),
+            nn.Dropout(dropout),
+            nn.Linear(inner_dim, dim_out, bias=bias),
+        ])
+
+    def forward(self, hidden_states):
+        for module in self.net:
+            hidden_states = module(hidden_states)
+        return hidden_states
+
+
+def get_timestep_embedding(timesteps, embedding_dim, flip_sin_to_cos=False,
+                           downscale_freq_shift=1, scale=1, max_period=10000):
+    """Sinusoidal timestep embeddings (DDPM)."""
+    assert len(timesteps.shape) == 1, "Timesteps should be a 1d-array"
+    half_dim = embedding_dim // 2
+    exponent = -math.log(max_period) * torch.arange(
+        start=0, end=half_dim, dtype=torch.float32, device=timesteps.device)
+    exponent = exponent / (half_dim - downscale_freq_shift)
+    emb = torch.exp(exponent)
+    emb = timesteps[:, None].float() * emb[None, :]
+    emb = scale * emb
+    emb = torch.cat([torch.sin(emb), torch.cos(emb)], dim=-1)
+    if flip_sin_to_cos:
+        emb = torch.cat([emb[:, half_dim:], emb[:, :half_dim]], dim=-1)
+    if embedding_dim % 2 == 1:
+        emb = F.pad(emb, (0, 1, 0, 0))
+    return emb
+
+
+class Timesteps(nn.Module):
+    def __init__(self, num_channels, flip_sin_to_cos, downscale_freq_shift, scale=1):
+        super().__init__()
+        self.num_channels = num_channels
+        self.flip_sin_to_cos = flip_sin_to_cos
+        self.downscale_freq_shift = downscale_freq_shift
+        self.scale = scale
+
+    def forward(self, timesteps):
+        return get_timestep_embedding(timesteps, self.num_channels,
+                                      flip_sin_to_cos=self.flip_sin_to_cos,
+                                      downscale_freq_shift=self.downscale_freq_shift,
+                                      scale=self.scale)
+
+
+class TimestepEmbedding(nn.Module):
+    """``linear_1``, SiLU, ``linear_2``."""
+
+    def __init__(self, in_channels, time_embed_dim):
+        super().__init__()
+        self.linear_1 = nn.Linear(in_channels, time_embed_dim, True)
+        self.act = nn.SiLU()
+        self.linear_2 = nn.Linear(time_embed_dim, time_embed_dim, True)
+
+    def forward(self, sample):
+        return self.linear_2(self.act(self.linear_1(sample)))
+
+
+class PixArtAlphaTextProjection(nn.Module):
+    """``linear_1``, GELU (tanh), ``linear_2``."""
+
+    def __init__(self, in_features, hidden_size, out_features=None, act_fn="gelu_tanh"):
+        super().__init__()
+        if act_fn != "gelu_tanh":
+            raise ValueError(f"Unknown activation function: {act_fn}")
+        out_features = hidden_size if out_features is None else out_features
+        self.linear_1 = nn.Linear(in_features=in_features, out_features=hidden_size, bias=True)
+        self.act_1 = nn.GELU(approximate="tanh")
+        self.linear_2 = nn.Linear(in_features=hidden_size, out_features=out_features, bias=True)
+
+    def forward(self, caption):
+        return self.linear_2(self.act_1(self.linear_1(caption)))
+
+
+def get_1d_rotary_pos_embed(dim, pos, theta=10000.0, freqs_dtype=torch.float32):
+    """RoPE cosines and sines ``[pos, dim]`` (float32), each frequency repeated twice."""
+    assert dim % 2 == 0
+    if isinstance(pos, int):
+        pos = torch.arange(pos)
+    freqs = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=freqs_dtype, device=pos.device) / dim))
+    freqs = torch.outer(pos, freqs)
+    freqs_cos = freqs.cos().repeat_interleave(2, dim=1, output_size=freqs.shape[1] * 2).float()
+    freqs_sin = freqs.sin().repeat_interleave(2, dim=1, output_size=freqs.shape[1] * 2).float()
+    return freqs_cos, freqs_sin
+
+
+def _native_attention(query, key, value, attn_mask=None):
+    """diffusers' default ("native") attention: inputs and output ``(B, N, H, D)``."""
+    if (attn_mask is not None and attn_mask.ndim == 2
+            and attn_mask.shape[0] == query.shape[0] and attn_mask.shape[1] == key.shape[1]):
+        attn_mask = attn_mask.unsqueeze(1).unsqueeze(1)
+    query, key, value = (x.permute(0, 2, 1, 3) for x in (query, key, value))
+    out = F.scaled_dot_product_attention(query=query, key=key, value=value, attn_mask=attn_mask,
+                                         dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False)
+    return out.permute(0, 2, 1, 3)
+
+
+@dataclass
+class Transformer2DModelOutput:
+    sample: torch.Tensor
+
+
+class _Config(dict):
+    """The model's constructor arguments; also readable as attributes."""
+
+    def __getattr__(self, name):
+        try:
+            return self[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+
+def register_to_config(init):
+    """Keep the constructor's arguments (with the defaults) in ``self.config``."""
+    signature = inspect.signature(init)
+
+    @functools.wraps(init)
+    def wrapper(self, *args, **kwargs):
+        bound = signature.bind(self, *args, **kwargs)
+        bound.apply_defaults()
+        config = dict(bound.arguments)
+        config.pop("self")
+        init(self, *args, **kwargs)
+        self.config = _Config(config)
+
+    return wrapper
+
+
+@contextlib.contextmanager
+def _no_init():
+    """Skip the initialization of the weights (``torch.nn.init``), as
+    diffusers' ``no_init_weights`` does: every weight is loaded afterwards, and
+    on the meta device it only costs time (0.7 s: the first random fill of a
+    meta tensor loads PyTorch's Python decompositions)."""
+    names = ("uniform_", "normal_", "trunc_normal_", "constant_", "ones_", "zeros_",
+             "kaiming_uniform_", "kaiming_normal_", "xavier_uniform_", "xavier_normal_")
+    saved = {name: getattr(nn.init, name) for name in names}
+    try:
+        for name in names:
+            setattr(nn.init, name, lambda tensor, *args, **kwargs: tensor)
+        yield
+    finally:
+        for name, f in saved.items():
+            setattr(nn.init, name, f)
+
+
+def _scale_shift_table(rows, dim):
+    # Through ``nn.init`` (``torch.randn(1, rows, dim) / dim ** 0.5`` in diffusers,
+    # the same distribution), so that ``_no_init`` skips it: ``torch.randn`` on
+    # the meta device imports sympy (0.5 s).
+    table = nn.Parameter(torch.empty(1, rows, dim))
+    nn.init.normal_(table, std=dim ** -0.5)
+    return table
+
+
+def _materialize(module: nn.Module, device, dtype) -> None:
+    """Give the parameters of a model built on the meta device uninitialized
+    memory on ``device`` (floating point ones in ``dtype``), and move the
+    buffers there (converted as ``Module.to`` converts them)."""
+    for m in module.modules():
+        for name, p in m._parameters.items():
+            if p is not None:
+                dt = dtype if dtype is not None and p.is_floating_point() else p.dtype
+                m._parameters[name] = nn.Parameter(
+                    torch.empty(p.shape, dtype=dt, device=device), requires_grad=p.requires_grad)
+        for name, b in m._buffers.items():
+            if b is not None:
+                if b.is_meta:
+                    raise RuntimeError(f"buffer {name!r} of {type(m).__name__} has no values")
+                m._buffers[name] = b.to(device, dtype if dtype is not None and b.is_floating_point() else None)
 
 
 # --------------------------------------------------------------------------- #
@@ -346,9 +560,6 @@ def _infer_local_thw(thw_global, k_local):
 class WanAttnProcessor:
     """Standard global attention used for cross-attention."""
 
-    _attention_backend = None
-    _parallel_config = None
-
     def __init__(self):
         if not hasattr(F, "scaled_dot_product_attention"):
             raise ImportError("WanAttnProcessor requires PyTorch 2.0+.")
@@ -377,14 +588,10 @@ class WanAttnProcessor:
             key_img, value_img = _get_added_kv_projections(attn, encoder_hidden_states_img)
             key_img = attn.norm_added_k(key_img).unflatten(2, (attn.heads, -1))
             value_img = value_img.unflatten(2, (attn.heads, -1))
-            hidden_states_img = dispatch_attention_fn(
-                query, key_img, value_img, attn_mask=None, dropout_p=0.0, is_causal=False,
-                backend=self._attention_backend, parallel_config=self._parallel_config)
+            hidden_states_img = _native_attention(query, key_img, value_img)
             hidden_states_img = hidden_states_img.flatten(2, 3).type_as(query)
 
-        hidden_states = dispatch_attention_fn(
-            query, key, value, attn_mask=attention_mask, dropout_p=0.0, is_causal=False,
-            backend=self._attention_backend, parallel_config=self._parallel_config)
+        hidden_states = _native_attention(query, key, value, attn_mask=attention_mask)
         hidden_states = hidden_states.flatten(2, 3).type_as(query)
 
         if hidden_states_img is not None:
@@ -403,6 +610,16 @@ def _projection_linear(weight, bias, source):
     layer.weight = nn.Parameter(weight, requires_grad=source.weight.requires_grad)
     layer.bias = nn.Parameter(bias, requires_grad=source.bias.requires_grad)
     return layer.train(source.training)
+
+
+def _pack(tensors):
+    if all(t.is_meta for t in tensors):
+        # Only the shape (``from_pretrained`` packs before the memory is given):
+        # the first ``torch.cat`` of meta tensors loads PyTorch's Python meta
+        # kernels, which takes 1.5 s.
+        shape = (sum(t.shape[0] for t in tensors), *tensors[0].shape[1:])
+        return torch.empty(shape, dtype=tensors[0].dtype, device="meta")
+    return torch.cat(tensors)
 
 
 def _export_projections(module, state, prefix, metadata):
@@ -424,10 +641,7 @@ def _import_projections(module, state, prefix, *args):
                     state[prefix + name + suffix] = torch.cat([state.pop(key) for key in keys])
 
 
-class WanAttention(torch.nn.Module, AttentionModuleMixin):
-    _default_processor_cls = WanAttnProcessor
-    _available_processors = [WanAttnProcessor]
-
+class WanAttention(torch.nn.Module):
     def __init__(self, dim, heads=8, dim_head=64, eps=1e-5, dropout=0.0,
                  added_kv_proj_dim=None, cross_attention_dim_head=None,
                  processor=None, is_cross_attention=None):
@@ -460,6 +674,9 @@ class WanAttention(torch.nn.Module, AttentionModuleMixin):
         self.register_state_dict_post_hook(_export_projections)
         self.register_load_state_dict_pre_hook(_import_projections)
 
+    def set_processor(self, processor):
+        self.processor = processor
+
     def _projection_groups(self):
         if self.is_cross_attention:
             yield "to_kv", ("to_k", "to_v")
@@ -484,8 +701,8 @@ class WanAttention(torch.nn.Module, AttentionModuleMixin):
                    for key in ("weight", "bias")):
                 return
             packed[name] = _projection_linear(
-                torch.cat([layer.weight for layer in layers]),
-                torch.cat([layer.bias for layer in layers]),
+                _pack([layer.weight for layer in layers]),
+                _pack([layer.bias for layer in layers]),
                 layers[0],
             )
 
@@ -723,12 +940,13 @@ class WanRotaryPosEmbed(nn.Module):
 
         freqs_dtype = torch.float32 if torch.backends.mps.is_available() else torch.float64
         freqs_cos, freqs_sin = [], []
-        for dim in [t_dim, h_dim, w_dim]:
-            fc, fs = get_1d_rotary_pos_embed(
-                dim, max_seq_len, theta, use_real=True,
-                repeat_interleave_real=True, freqs_dtype=freqs_dtype)
-            freqs_cos.append(fc)
-            freqs_sin.append(fs)
+        # On the CPU even inside ``torch.device("meta")`` (``from_pretrained``):
+        # these are computed here, not loaded.
+        with torch.device("cpu"):
+            for dim in [t_dim, h_dim, w_dim]:
+                fc, fs = get_1d_rotary_pos_embed(dim, max_seq_len, theta, freqs_dtype=freqs_dtype)
+                freqs_cos.append(fc)
+                freqs_sin.append(fs)
         self.register_buffer("freqs_cos", torch.cat(freqs_cos, dim=1), persistent=False)
         self.register_buffer("freqs_sin", torch.cat(freqs_sin, dim=1), persistent=False)
 
@@ -753,7 +971,6 @@ class WanRotaryPosEmbed(nn.Module):
         return freqs_cos_, freqs_sin_
 
 
-@maybe_allow_in_graph
 class WanTransformerBlock(nn.Module):
     def __init__(self, dim, ffn_dim, num_heads, qk_norm="rms_norm_across_heads",
                  cross_attn_norm=False, eps=1e-6, added_kv_proj_dim=None):
@@ -767,7 +984,7 @@ class WanTransformerBlock(nn.Module):
         self.norm2 = FP32LayerNorm(dim, eps, elementwise_affine=True) if cross_attn_norm else nn.Identity()
         self.ffn = FeedForward(dim, inner_dim=ffn_dim, activation_fn="gelu-approximate")
         self.norm3 = FP32LayerNorm(dim, eps, elementwise_affine=False)
-        self.scale_shift_table = nn.Parameter(torch.randn(1, 6, dim) / dim ** 0.5)
+        self.scale_shift_table = _scale_shift_table(6, dim)
         # Sequences longer than this run their per-token parts (norms, modulation,
         # FFN) this many tokens at a time to bound the memory. None: never.
         self.token_chunk: Optional[int] = None
@@ -866,6 +1083,10 @@ def compile_transformer_blocks(model, mode="default"):
     if not hasattr(torch, "compile"):
         logger.warning("torch.compile not available (requires PyTorch 2.0+). Skipping.")
         return
+    import torch._dynamo
+
+    # diffusers marked the block class so (``maybe_allow_in_graph``).
+    torch._dynamo.allow_in_graph(WanTransformerBlock)
     if mode == "reduce-overhead":
         logger.warning("compile_mode='reduce-overhead' is incompatible with the in-place "
                        "residuals; falling back to 'default'.")
@@ -879,15 +1100,10 @@ def compile_transformer_blocks(model, mode="default"):
 # Main model                                                                  #
 # --------------------------------------------------------------------------- #
 
-class WanTransformer3DModel(
-    ModelMixin, ConfigMixin, PeftAdapterMixin, FromOriginalModelMixin, CacheMixin, AttentionMixin
-):
-    _supports_gradient_checkpointing = True
-    _skip_layerwise_casting_patterns = ["patch_embedding", "condition_embedder", "norm"]
-    _no_split_modules = ["WanTransformerBlock"]
-    _keep_in_fp32_modules = ["time_embedder", "scale_shift_table", "norm1", "norm2", "norm3"]
+class WanTransformer3DModel(nn.Module):
     _keys_to_ignore_on_load_unexpected = ["norm_added_q"]
-    _repeated_blocks = ["WanTransformerBlock"]
+    config_name = "config.json"
+    weights_name = "diffusion_pytorch_model.safetensors"
 
     @register_to_config
     def __init__(self, patch_size=(1, 2, 2), num_attention_heads=40, attention_head_dim=128,
@@ -912,11 +1128,102 @@ class WanTransformer3DModel(
             for _ in range(num_layers)])
         self.norm_out = FP32LayerNorm(inner_dim, eps, elementwise_affine=False)
         self.proj_out = nn.Linear(inner_dim, out_channels * math.prod(patch_size))
-        self.scale_shift_table = nn.Parameter(torch.randn(1, 2, inner_dim) / inner_dim ** 0.5)
+        self.scale_shift_table = _scale_shift_table(2, inner_dim)
 
         self.gradient_checkpointing = False
         self._enable_swa = enable_swa
         self._self_attn_window_hw = self_attn_window_hw
+
+    # ------------------------------------------------------------------ #
+    # Loading and saving (the layout of diffusers' ``save_pretrained``)   #
+    # ------------------------------------------------------------------ #
+
+    @classmethod
+    def from_pretrained(cls, pretrained_model_name_or_path, subfolder=None, *,
+                        device=None, torch_dtype=None, pack_projections=False):
+        """The model saved in a folder (``config.json`` and
+        ``diffusion_pytorch_model.safetensors``), in eval mode. With a CUDA
+        ``device`` the weights go straight there (in ``torch_dtype``, converted
+        on the GPU) while the file is read; otherwise they are read into CPU
+        memory, then converted to ``torch_dtype`` if given. ``pack_projections``
+        packs the attention projections as ``fuse_qkv_projections`` does."""
+        try:
+            from ..weights import load_safetensors, load_safetensors_into
+        except ImportError:  # this file loaded on its own (tests/test_projections.py)
+            from swiftvr.weights import load_safetensors, load_safetensors_into
+
+        root = Path(pretrained_model_name_or_path)
+        if subfolder:
+            root = root / subfolder
+        config = json.loads((root / cls.config_name).read_text(encoding="utf-8"))
+        params = inspect.signature(cls.__init__).parameters
+        unknown = [k for k in config if not k.startswith("_") and k not in params]
+        if unknown:
+            logger.warning(f"{root / cls.config_name}: ignoring {unknown}")
+        kwargs = {k: v for k, v in config.items() if not k.startswith("_") and k in params}
+        with torch.device("meta"), _no_init():
+            model = cls(**kwargs)
+
+        path = root / cls.weights_name
+        device = torch.device(device) if device is not None else torch.device("cpu")
+        if device.type == "cuda":
+            if pack_projections:
+                # Before the memory is given: packing on the GPU afterwards left
+                # the separate weights' gaps between the others (0.6 GiB more
+                # reserved in a 4K run). The checkpoint's names are views into
+                # the packed tensors (``_export_projections``).
+                model.fuse_qkv_projections()
+            _materialize(model, device, torch_dtype)
+            buffers = {name for name, _ in model.named_buffers()}
+            unexpected = load_safetensors_into(path, {
+                k: v for k, v in model.state_dict(keep_vars=True).items() if k not in buffers})
+        else:
+            state = load_safetensors(path)
+            expected = set(model.state_dict())
+            unexpected = [k for k in state if k not in expected]
+            for k in unexpected:
+                del state[k]
+            model.load_state_dict(state, strict=True, assign=True)
+            if pack_projections:
+                model.fuse_qkv_projections()
+            model.to(device, torch_dtype)
+        unexpected = [k for k in unexpected
+                      if not any(p in k for p in cls._keys_to_ignore_on_load_unexpected)]
+        if unexpected:
+            raise RuntimeError(f"{path}: unexpected tensors {unexpected[:5]}"
+                               f"{' ...' if len(unexpected) > 5 else ''}")
+        return model.eval()
+
+    def save_pretrained(self, save_directory):
+        """Save ``config.json`` and ``diffusion_pytorch_model.safetensors``
+        (with the checkpoint's names, also when the projections are packed)."""
+        from safetensors.torch import save_file
+
+        directory = Path(save_directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        config = {"_class_name": type(self).__name__, **self.config}
+        (directory / self.config_name).write_text(
+            json.dumps(config, indent=2, sort_keys=True, default=list) + "\n", encoding="utf-8")
+        state = {k: v.detach().to("cpu").contiguous().clone() for k, v in self.state_dict().items()}
+        save_file(state, str(directory / self.weights_name), metadata={"format": "pt"})
+
+    @property
+    def device(self) -> torch.device:
+        return next(self.parameters()).device
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return next(self.parameters()).dtype
+
+    def fuse_qkv_projections(self):
+        for m in self.modules():
+            if isinstance(m, WanAttention):
+                m.fuse_projections()
+
+    def unfuse_qkv_projections(self):
+        for m in self.modules():
+            if isinstance(m, WanAttention):
+                m.unfuse_projections()
 
     def prepare_for_inference(self, attention_backend="auto", use_torch_compile=False, compile_mode="default"):
         backend = set_attention_backend(attention_backend)
@@ -965,14 +1272,7 @@ class WanTransformer3DModel(
     @torch.inference_mode()
     def forward(self, hidden_states, timestep, encoder_hidden_states,
                 encoder_hidden_states_image=None, return_dict=True, attention_kwargs=None):
-        if attention_kwargs is not None:
-            attention_kwargs = attention_kwargs.copy()
-            lora_scale = attention_kwargs.pop("scale", 1.0)
-        else:
-            lora_scale = 1.0
-        if USE_PEFT_BACKEND:
-            scale_lora_layers(self, lora_scale)
-
+        # ``attention_kwargs`` carried diffusers' LoRA scale; the model has no LoRA.
         B, C, F_, H, W = hidden_states.shape
         p_t, p_h, p_w = self.config.patch_size
         ppf, pph, ppw = F_ // p_t, H // p_h, W // p_w
@@ -1028,9 +1328,6 @@ class WanTransformer3DModel(
         hidden_states = hidden_states.reshape(B, ppf, pph, ppw, p_t, p_h, p_w, -1)
         hidden_states = hidden_states.permute(0, 7, 1, 4, 2, 5, 3, 6)
         output = hidden_states.flatten(6, 7).flatten(4, 5).flatten(2, 3)
-
-        if USE_PEFT_BACKEND:
-            unscale_lora_layers(self, lora_scale)
 
         if not return_dict:
             return (output,)

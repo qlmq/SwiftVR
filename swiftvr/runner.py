@@ -40,7 +40,11 @@ def cuda_synchronize():
 
 def enable_max_fps_runtime(allow_tf32=True):
     if torch.cuda.is_available():
-        torch.backends.cudnn.benchmark = True
+        # No cuDNN autotuning: it took about 2 s in the first clip (each
+        # convolution shape is timed once), and the heuristics' kernels are as
+        # fast except for the decoder's temporal convolution, which turns it on
+        # for itself (``models.reae.TGrow``).
+        torch.backends.cudnn.benchmark = False
         torch.backends.cuda.matmul.allow_tf32 = bool(allow_tf32)
         torch.backends.cudnn.allow_tf32 = bool(allow_tf32)
     try:

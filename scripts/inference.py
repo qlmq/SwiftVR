@@ -163,8 +163,9 @@ def main(args):
 
     from swiftvr import SwiftVRPipeline
 
-    pipe = SwiftVRPipeline.from_pretrained(args.checkpoint).to(
-        args.device, dtype=args.dtype,
+    # With the device, the transformer's weights go straight to the GPU.
+    pipe = SwiftVRPipeline.from_pretrained(
+        args.checkpoint, device=args.device, dtype=args.dtype,
         attention_backend=args.attention_backend,
         torch_compile=args.torch_compile)
 

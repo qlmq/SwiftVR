@@ -17,7 +17,7 @@ from typing import Optional, Tuple
 import torch
 
 from .models import ReAE, WanTransformer3DModel
-from .weights import load_safetensors, safetensors_without_mmap
+from .weights import load_safetensors
 from .streaming import StreamingTAE, StreamingDiT
 from .io import (
     get_video_info,
@@ -94,19 +94,31 @@ class SwiftVRPipeline:
         upscale_mode: str = "bilinear",
         device=None,
         dtype=None,
+        attention_backend: str = "auto",
+        torch_compile: bool = False,
     ) -> "SwiftVRPipeline":
+        """Load the models; with ``device`` or ``dtype``, also ``to(device, dtype,
+        attention_backend=..., torch_compile=...)``. On CUDA the transformer's
+        weights go straight to the GPU in ``dtype`` while they are read (about
+        4 s instead of 8 s for loading, then converting and copying them)."""
         root = Path(checkpoint_dir)
 
         reae = ReAE(str(root / reae_filename))
-        # Without safetensors' memory map (see ``weights``): it crashed the load
-        # on Windows when the system commit ran short.
-        with safetensors_without_mmap():
-            transformer = WanTransformer3DModel.from_pretrained(str(root), subfolder=transformer_subfolder)
+        # The weights are read without a memory map (see ``weights``): safetensors'
+        # map crashed the load on Windows when the system commit ran short.
+        load_device = torch.device(device) if device is not None else None
+        direct = load_device is not None and load_device.type == "cuda"
+        transformer = WanTransformer3DModel.from_pretrained(
+            str(root), subfolder=transformer_subfolder,
+            device=load_device if direct else None,
+            torch_dtype=_as_dtype(dtype or "float32") if direct else None,
+            pack_projections=direct)
         prompt_emb = load_safetensors(root / prompt_embedding_filename)["prompt_emb"][0]
 
         pipe = cls(reae, transformer, prompt_emb, upscale_mode=upscale_mode)
         if device is not None or dtype is not None:
-            pipe.to(device or "cpu", dtype=dtype or "float32")
+            pipe.to(device or "cpu", dtype=dtype or "float32",
+                    attention_backend=attention_backend, torch_compile=torch_compile)
         return pipe
 
     def to(self, device=None, dtype=None, *, attention_backend="auto", torch_compile=False):
@@ -123,7 +135,8 @@ class SwiftVRPipeline:
             self.transformer.set_block_offload(0)
 
         enable_max_fps_runtime(allow_tf32=True)
-        # Pack on the loading device before transferring the model to the GPU.
+        # Pack the projections (done already when the model was loaded straight
+        # to the GPU), then move it: the packed values are the same either way.
         if not self._prepared and hasattr(self.transformer, "prepare_for_inference"):
             self.transformer.prepare_for_inference(
                 attention_backend=attention_backend,

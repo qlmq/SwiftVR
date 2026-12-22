@@ -78,7 +78,14 @@ class TGrow(nn.Module):
             return self.proj(x)
         x = x.unsqueeze(2)
         x = F.interpolate(x, size=(self.stride, H, W), mode='nearest')
-        x = self.conv3d(x)
+        # Autotuned: without it cuDNN picks a kernel nearly twice as slow here in the
+        # pipeline (its faster kernels need workspace memory).
+        benchmark = torch.backends.cudnn.benchmark
+        torch.backends.cudnn.benchmark = True
+        try:
+            x = self.conv3d(x)
+        finally:
+            torch.backends.cudnn.benchmark = benchmark
         return x.permute(0, 2, 1, 3, 4).reshape(NT * self.stride, C, H, W)
 
 

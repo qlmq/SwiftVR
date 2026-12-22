@@ -3,9 +3,8 @@
 #   pip install torch==2.16.0 torchvision==0.29.2 --index-url https://download.pytorch.org/whl/cu132
 torch==2.16.0
 torchvision==0.29.2
-diffusers==0.43.0
-transformers==5.27.1
-accelerate==1.16.0
+# diffusers (with transformers and accelerate) is not needed since 2026-12-22: the
+# model's few diffusers parts are in swiftvr/models/transformer.py.
 safetensors==0.8.0
 numpy==2.5.5
 pillow==13.0.0

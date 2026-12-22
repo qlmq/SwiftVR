@@ -24,15 +24,28 @@ on a 16 GB GPU and to be used as a task of a video processing queue.
     hardware encoder at 4K, at the same speed and bit-identical.
   * `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` by default (an explicit
     setting in the environment wins).
+* **Faster, with the same output.** The changes below keep the computation;
+  run deterministically (cuDNN autotuning off), the output is bit-identical to
+  the version before them:
+  * Startup is about 8 s shorter. The model no longer imports diffusers (the few
+    parts of it the model uses are in `swiftvr/models/transformer.py`), and the
+    transformer's weights are read straight into GPU memory, converted to
+    bfloat16 there (`swiftvr/weights.py`).
+  * The first clip is about 3 s shorter: cuDNN autotuning, which timed every
+    convolution shape once, is used only for the decoder's temporal convolution,
+    the one layer where cuDNN's heuristics pick a slow kernel.
+  * The DiT is about 10% faster at 1080p (3% at 4K): bfloat16 layer norms no
+    longer go through float32 copies (the result is the same to the bit), and
+    the token sequence is contiguous.
 * **Errors end the run.** An exception in any pipeline thread (reader, H2D, GPU,
   writer) is re-raised in the main thread and the process exits with code 1,
   instead of blocking on a full queue with the GPU memory held.
 * **The weights are read, not memory-mapped.** `swiftvr/weights.py` reads the
-  checkpoints into ordinary memory, a few threads at a time. On Windows,
-  safetensors' memory map needed twice the transformer's size (37 GiB) of free
-  system commit for a moment and crashed with an access violation when there
-  was less. Loading takes as long as before (the map read the file later,
-  while the model moved to the GPU).
+  checkpoints a few threads at a time. On Windows, safetensors' memory map
+  needed twice the transformer's size (37 GiB) of free system commit for a
+  moment and crashed with an access violation when there was less. The
+  transformer's weights go straight to the GPU, 8 MiB at a time per thread:
+  loading uses under 1 GiB of RAM (it used 20 GiB).
 * **Every frame is kept.** The end of the clip is padded to 4k + 1 frames with
   its last frame and the padding is not written (the original dropped up to 3
   frames). Image folders are read whole.
@@ -57,8 +70,8 @@ on a 16 GB GPU and to be used as a task of a video processing queue.
   status 130 when `cancel` arrives on stdin, also right after the start (PyTorch is
   imported after the arguments, the input and the encoder are checked). An error
   whose message has several lines ends stderr with a one-line summary.
-* Up-to-date dependencies (Python 3.12+, PyTorch 2.16), and CPU tests for the
-  above in `tests/test_streaming.py`.
+* Up-to-date dependencies (Python 3.12+, PyTorch 2.16; diffusers is no longer
+  needed), and tests for the above in `tests/`.
 
 ## Installation
 
@@ -132,11 +145,13 @@ bfloat16, PyTorch SDPA):
 
 | Output | Steady speed (GPU, 24-frame clips) | VRAM of the process (nvidia-smi) |
 | --- | --- | --- |
-| 1920×1080 (from 480×270) | ≈2.4 s per clip ≈ 9.9 FPS | ≈11.5 GiB |
-| 3840×2160 (from 960×540) | ≈10.0 s per clip ≈ 2.4 FPS | ≈10.7 GiB |
+| 1920×1080 (from 480×270) | ≈2.3 s per clip ≈ 10.3 FPS | ≈11.5 GiB |
+| 3840×2160 (from 960×540) | ≈9.6 s per clip ≈ 2.5 FPS | ≈10.7 GiB |
 
-The first clip is slower (cuDNN autotuning), and loading the model takes about
-12 s.
+The first clip is slower (about 3.8 s at 1080p, 12 s at 4K), and starting
+(imports and loading the model) takes about 6 s. A 95-frame 1080p clip takes
+about 21 s from start to finish (35 s before the speed-ups), a 61-frame 4K clip
+about 46 s (60 s).
 
 ## Tests
 
@@ -144,7 +159,7 @@ The first clip is slower (cuDNN autotuning), and loading the model takes about
 PYTHONPATH=. python -m unittest discover -s tests
 ```
 
-CPU only; no weights needed.
+No weights needed. The tests that need CUDA are skipped without it.
 
 ## License
 

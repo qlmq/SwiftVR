@@ -219,31 +219,33 @@ class _BoundedRunner:
         N, T, C, H, W = x.shape
         plan = (self._plan(C, H, W, x.element_size(), int(budget)) if budget
                 else [(0, 0)] * len(self.segments))
+        yield from self._go(0, x, state, plan)
 
-        def go(k, x):
-            if k == len(self.segments):
-                yield x
-                return
-            s0, core, post, scale, halo = self.segments[k]
-            frames, rows = plan[k]
-            step = frames or x.shape[1]
-            for s in range(0, x.shape[1], step):
-                y = x[:, s:s + step]
-                if core:
-                    y, ns = apply_parallel_with_boundary(core, y, state, s0)
-                    state.update(ns)
-                    if y is None or not y.shape[1]:
-                        continue
-                if post:
-                    n, t = y.shape[:2]
-                    flat = run_banded(post, y.reshape(n * t, *y.shape[2:]),
-                                      max(1, rows // t) if rows else 0, scale, halo)
-                    y = flat.view(n, -1, *flat.shape[1:])
-                    del flat
-                yield from go(k + 1, y)
-                del y
-
-        yield from go(0, x)
+    def _go(self, k, x, state, plan):
+        # A method, not a nested recursive function: a closure that refers to
+        # itself is a reference cycle, which kept ``state`` (0.9 GiB of decoder
+        # state at 4K) alive after ``reset`` until the garbage collector ran.
+        if k == len(self.segments):
+            yield x
+            return
+        s0, core, post, scale, halo = self.segments[k]
+        frames, rows = plan[k]
+        step = frames or x.shape[1]
+        for s in range(0, x.shape[1], step):
+            y = x[:, s:s + step]
+            if core:
+                y, ns = apply_parallel_with_boundary(core, y, state, s0)
+                state.update(ns)
+                if y is None or not y.shape[1]:
+                    continue
+            if post:
+                n, t = y.shape[:2]
+                flat = run_banded(post, y.reshape(n * t, *y.shape[2:]),
+                                  max(1, rows // t) if rows else 0, scale, halo)
+                y = flat.view(n, -1, *flat.shape[1:])
+                del flat
+            yield from self._go(k + 1, y, state, plan)
+            del y
 
 
 class StreamingTAE:

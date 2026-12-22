@@ -82,7 +82,10 @@ def _dit_forward_chunk(transformer, chunk, temb, tp, enc_hs, t_off=0):
     B, C, F, H, W = chunk.shape
     ppf, pph, ppw = F // p_t, H // p_h, W // p_w
     rope = _rope_with_offset(transformer.rope, ppf, pph, ppw, t_off)
-    hs = transformer.patch_embedding(chunk).flatten(2).transpose(1, 2)
+    # Contiguous, as in the model's own forward: a transposed view made every
+    # layer norm copy it and every residual update stride through it (the same
+    # values, faster).
+    hs = transformer.patch_embedding(chunk).flatten(2).transpose(1, 2).contiguous()
 
     thw_global = (ppf, pph, ppw)
     for i, blk in enumerate(transformer.blocks):
