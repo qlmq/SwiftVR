@@ -191,7 +191,10 @@ about 6 s. From start to finish, a 95-frame 1080p clip takes about 21 s by defau
 PYTHONPATH=. python -m unittest discover -s tests
 ```
 
-No weights needed. The tests that need CUDA are skipped without it.
+No weights needed; about 10 seconds. `tests/test_command_line.py` runs
+`scripts/inference.py` with stand-ins for the models, `tests/test_models.py` the
+parts of the models with tiny random weights (what needs CUDA or Triton is skipped
+without it).
 
 ## License
 

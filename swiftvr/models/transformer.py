@@ -1095,10 +1095,10 @@ def compile_transformer_blocks(model, mode="default"):
     if not hasattr(torch, "compile"):
         logger.warning("torch.compile not available (requires PyTorch 2.0+). Skipping.")
         return
-    import torch._dynamo
+    from torch._dynamo import allow_in_graph
 
     # diffusers marked the block class so (``maybe_allow_in_graph``).
-    torch._dynamo.allow_in_graph(WanTransformerBlock)
+    allow_in_graph(WanTransformerBlock)
     if mode == "reduce-overhead":
         logger.warning("compile_mode='reduce-overhead' is incompatible with the in-place "
                        "residuals; falling back to 'default'.")
@@ -1159,10 +1159,7 @@ class WanTransformer3DModel(nn.Module):
         on the GPU) while the file is read; otherwise they are read into CPU
         memory, then converted to ``torch_dtype`` if given. ``pack_projections``
         packs the attention projections as ``fuse_qkv_projections`` does."""
-        try:
-            from ..weights import load_safetensors, load_safetensors_into
-        except ImportError:  # this file loaded on its own (tests/test_projections.py)
-            from swiftvr.weights import load_safetensors, load_safetensors_into
+        from ..weights import load_safetensors, load_safetensors_into
 
         root = Path(pretrained_model_name_or_path)
         if subfolder:
